@@ -8,7 +8,7 @@ Fluid can stick to moving characters, run down a surface, stretch between two co
 
 1. Install BepInEx 6 IL2CPP for AmanatsuLocation. Run the game once, then close it.
 2. If you have AL Fluid Continuity, move its old `AL_FluidContinuity.dll` out of `BepInEx/plugins`. Keep your configuration file.
-3. Download **AL_FluidDynamics-0.1.62.zip** from [Releases](https://github.com/rock-1995/AL_FluidDynamics/releases). Extract it into the game folder. Check for `BepInEx/plugins/AL_FluidDynamics/AL_FluidDynamics.dll`.
+3. Download **AL_FluidDynamics-0.1.64.zip** from [Releases](https://github.com/rock-1995/AL_FluidDynamics/releases). Extract it into the game folder. Check for `BepInEx/plugins/AL_FluidDynamics/AL_FluidDynamics.dll`.
 4. Start the game. With Configuration Manager installed, press **F1** and open **AL Fluid Dynamics**.
 
 The plugin keeps the original BepInEx ID and reads `BepInEx/config/local.al.fluidcontinuity.cfg`. Existing settings take precedence. New installations and individual resets use the updated defaults.
@@ -17,6 +17,16 @@ The plugin keeps the original BepInEx ID and reads `BepInEx/config/local.al.flui
 
 - The F1 window uses the IL2CPP build of [BepInEx Configuration Manager](https://github.com/BepInEx/BepInEx.ConfigurationManager/releases) and the AL IMGUI patcher from [AL BepisPlugins](https://github.com/IllusionMods/BepisPlugins/releases/tag/r21.1.4.1). Place `AL_IMGUIModule.Il2Cpp.CoreCLR.Patcher.dll` in `BepInEx/patchers/`.
 - [AL Pregnancy](https://github.com/rock-1995/AL_Pregnancy.dll/releases/latest) can scale timed leakage using the character's residual fluid.
+
+## Surface contacts
+
+With strand mode enabled, the visible meshes of equipped accessories can catch droplets and support strands. These contacts do not leave a mark on the skin beneath the item. When the game rebuilds a character after an H scene, strands follow the matching hair, garment or accessory if its mesh layout is compatible.
+
+**Keep Obi collisions active** in group 06 is off by default. Existing configurations retain their saved value.
+
+## Adjust trail spacing
+
+In **11 Strand contact**, **Trail bead spacing multiplier** defaults to **0.5** for a denser 3D trail. Set it to 1 to restore the previous spacing. As the pool moves, it leaves droplets closer together at lower values, which uses the available liquid over a shorter distance. **Volume to start pooling** must be above zero.
 
 ## Tune contact strands
 
