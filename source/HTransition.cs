@@ -1,4 +1,4 @@
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // Loaded/active Unity objects can still belong to an unfinished native async operation.
 internal sealed class HTransition

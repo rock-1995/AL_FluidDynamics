@@ -1,6 +1,6 @@
 using Obi;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // The game explicitly supplies its semen pool at ObiFluid._objPrefab[0].
 // The three standard emission routes borrow actors from this pool. Camera

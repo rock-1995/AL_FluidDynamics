@@ -4,7 +4,7 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using Object = UnityEngine.Object;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal sealed class SurfaceCanvas : IDisposable
 {
@@ -45,7 +45,7 @@ internal sealed class SurfaceCanvas : IDisposable
     private SurfaceCanvas(SurfaceGeometry geometry, FFCanvas nativeCanvas, FFEffects nativeEffects, FFSimulator nativeSim, TextureChannel channel, int fluidChannel)
     {
         source = geometry.Source;
-        holder = new GameObject("FluidContinuity surface canvas");
+        holder = new GameObject("FluidDynamics surface canvas");
         holder.SetActive(false);
         holder.layer = source.gameObject.layer;
         holder.transform.SetParent(source.transform, false);

@@ -1,6 +1,6 @@
 using BepInEx.Configuration;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // Configuration Manager reads these optional fields by name.
 internal sealed class ConfigurationManagerAttributes
@@ -22,7 +22,8 @@ internal static class Settings
     internal const string Arousal = "08 Arousal and clothing wetness";
     internal const string Clothing = Arousal;
     internal const string Diagnostics = "09 Diagnostics";
-    private static readonly string[] Groups = { General, Persistence, Game, Residual, Variation, Appearance, Flow, Arousal, Diagnostics };
+    private static readonly string[] Groups = { General, Persistence, Game, Residual, Variation, Appearance, Flow, Arousal, Diagnostics,
+        "10 Strand simulation", "11 Strand contact", "12 Strand appearance" };
     private static ConfigFile config;
     private static readonly HashSet<ConfigDefinition> existing = new();
     private static readonly Dictionary<int, string> legacySections = new();
@@ -39,73 +40,113 @@ internal static class Settings
         try
         {
             Plugin.Enabled = Bind(1, General, "Enabled", true, "Enable plugin",
-                "Enable fluid continuity, surface adhesion and the settings below. Changes apply in game. Massage and water-gun effects remain controlled by the game.");
-            StaticStains.Show = Bind(8, General, "ShowStaticSemenTextures", false, "Enable native static semen textures", "Enable the game's fixed semen decals on the face, body and clothes. When disabled, skip static-stain contact detection and level updates. Existing records are retained, but contacts while disabled add no new static stains. Dynamic fluid textures remain active.");
+                "Enable fluid simulation, surface trails and persistence. The game still handles massage and water gun effects.");
+            StaticStains.Show = Bind(8, General, "ShowStaticSemenTextures", false, "Show static semen stains",
+                "Show the game's fixed stains on the face, body and clothing. Turn off to hide existing stains and stop new ones. Dynamic trails remain active.");
 
-            Plugin.Preserve = Bind(2, Persistence, "PreserveUntilTimeChange", true, "Retain surface effects between scenes",
-                "Keep static stain records, dynamic fluid textures, skin wetness, clothing wetness and clothing transparency between H scenes, until the in-game time period changes.");
-            Plugin.Physics = Bind(2, Persistence, "PreservePhysicalParticles", true, "Retain physical droplets after H",
-                "Requires surface retention. Keep existing native droplets when H ends instead of clearing them. They continue moving and expire at their configured lifetime.");
+            Plugin.Preserve = Bind(2, Persistence, "PreserveUntilTimeChange", true, "Keep surface effects between scenes",
+                "Keep stains, fluid trails, skin and clothing wetness, and clothing transparency until the next in-game time period.");
+            Plugin.Physics = Bind(2, Persistence, "PreservePhysicalParticles", true, "Keep strands and droplets after H scenes",
+                "Requires surface effects to persist between scenes. Strands and droplets continue moving and keep their usual lifetimes.");
             Plugin.Evaporation = Float(3, Persistence, "EvaporationMultiplier", 0, 0, 20, "Surface evaporation multiplier",
-                "Evaporation rate for dynamic surface textures: 1 = game speed, 0 = no evaporation, 0.5 = half speed. Flow and blurring continue. This does not change physical droplet lifetime.");
+                "Scale how fast surface trails evaporate. Use 1 for the game's rate or 0 to stop evaporation. Surface flow and droplet lifetimes stay the same.");
 
-            Plugin.IncludeGameFlows = Bind(9, Game, "Enabled", true, "Adjust game emission",
-                "Apply this group's parameters to vaginal withdrawal, anal withdrawal and direct male emission. When disabled, new emissions use the game's parameters. Camera pour keeps its native emission amount, speed and lifetime.");
-            Plugin.GameAmount = Float(9, Game, "AmountMultiplier", .43668124f, 0, 5, "Fluid amount multiplier",
-                "Particle count per native emission, relative to its original recipe. 1 = original amount; 0 = no new particles from these emission routes.");
-            Plugin.GameSpeed = Float(9, Game, "SpeedMultiplier", 1, .01f, 5, "Launch speed multiplier",
-                "Multiply the original launch speed. Emission variation is applied afterwards.");
-            Plugin.GameLifetime = Float(9, Game, "LifetimeSeconds", 0, 0, 600, "Droplet lifetime (seconds)",
-                "Lifetime of new game-emission droplets while airborne or attached to a character. 0 = no timed expiry. Settled floor fluid uses its separate floor lifetime. Particle limits and scene cleanup still apply.");
-            Plugin.GameMaxParticles = Bind(9, Game, "MaxParticlesPerOutlet", 201, "Maximum particles per outlet",
-                "Maximum live game-emission particles per character and outlet, including attached and settled particles. Direct male emission shares the receiving character's vaginal group. Excess particles are removed individually, oldest first. Applies immediately.", new AcceptableValueRange<int>(1, 20000));
-            Plugin.GameOffsetX = Float(9, Game, "LocalOffsetX", 0, -.2f, .2f, "Launch offset X (meters)", "Local X offset from the native emission anchor.");
-            Plugin.GameOffsetY = Float(9, Game, "LocalOffsetY", 0, -.2f, .2f, "Launch offset Y (meters)", "Local Y offset from the native emission anchor.");
-            Plugin.GameOffsetZ = Float(9, Game, "LocalOffsetZ", 0, -.2f, .2f, "Launch offset Z (meters)", "Local Z offset from the native emission anchor.");
+            Plugin.IncludeGameFlows = Bind(9, Game, "Enabled", true, "Handle game emissions",
+                "Let the plugin handle external shots, camera pours, spitting and withdrawal. In strand mode, adjust spitting and withdrawal in group 04. Timed leaks have their own switch.");
+            Plugin.GameAmount = Float(9, Game, "AmountMultiplier", .50218344f, 0, 5, "Shot amount multiplier",
+                "Scale the flow rate of each external shot and camera pour. Set to 0 to stop new sprays. In Obi mode, this scales the particle count.");
+            Plugin.GameSpeed = Float(9, Game, "SpeedMultiplier", 1.339214f, .01f, 5, "Launch speed multiplier",
+                "Scale the base speed of external shots and camera pours. In Obi mode, this scales the game's launch speed.");
+            EmissionVariation.Angle = Float(11, Game, "AngleDegrees", 30, 0, 180, "Maximum launch angle (degrees)",
+                "Limit the random deviation from the launch direction for external shots and Obi particles. Set to 0 for no spread. Camera pours in strand mode follow the aim direction.");
+            EmissionVariation.Speed = Float(11, Game, "SpeedPercent", 20, 0, 100, "Launch speed variation (%)",
+                "Vary the speed of external shots and Obi particles after applying the multiplier. At 20, speeds range from 80% to 120%. Camera pours in strand mode skip random variation.");
+            MoveFrom(Variation, EmissionVariation.Angle);
+            MoveFrom(Variation, EmissionVariation.Speed);
+            Plugin.GameLifetime = Float(9, Game, "LifetimeSeconds", 0, 0, 600, "Shot attachment lifetime (s)",
+                "Age limit for shots and camera pours attached to a character. Airborne and floor droplets have separate lifetimes. Obi sets the lifetime at launch. Set to 0 for no time limit.");
+            Plugin.GameMaxParticles = Bind(9, Game, "MaxParticlesPerOutlet", 800, "Shot particle limit per outlet",
+                "Count airborne, attached and settled particles. External shots and camera pours have separate limits. Older particles are removed first.", new AcceptableValueRange<int>(1, 20000));
+            Plugin.GameOffsetX = Float(9, Game, "LocalOffsetX", 0, -.2f, .2f, "Shot outlet X offset (AL units)",
+                "Move the shot origin along the outlet's local X axis. An offset of 0.01 equals 1 mm.");
+            Plugin.GameOffsetY = Float(9, Game, "LocalOffsetY", 0, -.2f, .2f, "Shot outlet Y offset (AL units)",
+                "Move the shot origin along the outlet's local Y axis. An offset of 0.01 equals 1 mm.");
+            Plugin.GameOffsetZ = Float(9, Game, "LocalOffsetZ", 0, -.2f, .2f, "Shot outlet Z offset (AL units)",
+                "Move the shot origin along the outlet's local Z axis. An offset of 0.01 equals 1 mm.");
 
-            Plugin.Leak = Bind(4, Residual, "Enabled", true, "Enable residual leakage",
-                "Check each vaginal and anal outlet at random intervals. A successful check emits native droplets and applies the configured clothing wetness and transparency.");
-            Plugin.LeakMin = Float(4, Residual, "IntervalMinSeconds", 5, .1f, 3600, "Minimum check interval (seconds)", "Shortest interval between leakage checks, measured in running game time.");
-            Plugin.LeakMax = Float(4, Residual, "IntervalMaxSeconds", 50.26026f, .1f, 3600, "Maximum check interval (seconds)", "Longest interval between leakage checks. Reversed minimum and maximum values are automatically swapped.");
-            Plugin.LeakChance = Float(4, Residual, "Chance", .6f, 0, 1, "Chance per check", "Probability of leakage at each check: 0 = never, 1 = always. The pregnancy link can scale this further.");
-            Plugin.ScaleByPregnancyResidual = Bind(4, Residual, "ScaleByPregnancyResidual", true, "Link vaginal leakage to pregnancy residual",
-                "Use the character's current residual fraction (0 to 1), including after loading a save. Each leakage emits native recipe count x Fluid amount multiplier x residual fraction, rounded to whole particles (minimum one for a positive emission). Chance per check is also multiplied by the fraction; zero residual emits nothing. Anal leakage uses this period's recorded events. Without the link, vaginal leakage also uses recorded events.");
-            Plugin.NativeAmount = Float(4, Residual, "NativeFlowAmountMultiplier", .30567688f, 0, 5, "Fluid amount multiplier", "Particle count per leakage batch relative to the native withdrawal recipe. A 200-particle recipe at 0.25 emits 50 particles. 0 disables new leakage particles.");
-            Plugin.NativeSpeed = Float(4, Residual, "NativeFlowSpeedMultiplier", 1, .01f, 5, "Launch speed multiplier", "Multiply the native withdrawal recipe's launch speed. Emission variation is applied afterwards.");
-            Plugin.NativeMaxParticles = Bind(4, Residual, "NativeFlowMaxParticlesPerOutlet", 81, "Maximum particles per outlet", "Maximum live leakage particles for each outlet, including airborne, attached and settled particles. Excess particles are removed individually, oldest first. Applies immediately.", new AcceptableValueRange<int>(1, 20000));
-            Plugin.ShareLeakageLimit = Bind(4, Residual, "ShareLimitAcrossCharacters", true, "Share leakage limits across characters", "When enabled, all characters share one limit for vaginal leakage and another for anal leakage. When disabled, each character has their own limit for each outlet. Applies to existing particles immediately.");
-            Plugin.DripLifetime = Float(4, Residual, "PhysicalLifetimeSeconds", 0, 0, 600, "Droplet lifetime (seconds)", "Lifetime of new residual-leakage droplets while airborne or attached to a character. 0 = no timed expiry. Settled floor fluid uses its separate floor lifetime. Particle limits and scene cleanup still apply.");
-            Plugin.DripOffsetX = Float(4, Residual, "PhysicalLocalOffsetX", 0, -.2f, .2f, "Launch offset X (meters)", "Local X offset from the native vaginal or anal anchor.");
-            Plugin.DripOffsetY = Float(4, Residual, "PhysicalLocalOffsetY", 0, -.2f, .2f, "Launch offset Y (meters)", "Local Y offset from the native vaginal or anal anchor.");
-            Plugin.DripOffsetZ = Float(4, Residual, "PhysicalLocalOffsetZ", 0, -.2f, .2f, "Launch offset Z (meters)", "Local Z offset from the native vaginal or anal anchor.");
+            Plugin.Leak = Bind(4, Residual, "Enabled", true, "Enable timed leaks",
+                "Check for leaks at random intervals. In strand mode, spitting and withdrawal share the leak settings and work even when timed leaks are off.");
+            Plugin.LeakMin = Float(4, Residual, "IntervalMinSeconds", 5, .1f, 3600, "Minimum leak check interval (s)",
+                "Shortest wait between timed leak checks, measured in game time.");
+            Plugin.LeakMax = Float(4, Residual, "IntervalMaxSeconds", 47.26026f, .1f, 3600, "Maximum leak check interval (s)",
+                "Choose a random wait between the two intervals. Reversed bounds are swapped automatically.");
+            Plugin.LeakChance = Float(4, Residual, "Chance", .6f, 0, 1, "Leak chance per check",
+                "Set the base chance of a timed leak from 0 to 1. A value of 0.6 gives a 60% chance before AL Pregnancy scaling.");
+            Plugin.ScaleByPregnancyResidual = Bind(4, Residual, "ScaleByPregnancyResidual", true, "Link timed leaks to AL Pregnancy",
+                "Scale vaginal leak chance and amount by the residual fraction saved by AL Pregnancy. With the link off or unavailable, use events from the current time period. Anal leaks always use those events.");
+            Plugin.NativeAmount = Float(4, Residual, "NativeFlowAmountMultiplier", 1, 0, 5, "Leak amount multiplier",
+                "Scale each strand's flow rate for timed leaks, spitting and withdrawal. Set to 0 to stop new strands for these events. In Obi mode, this scales the particle count for timed leaks.");
+            Plugin.NativeSpeed = Float(4, Residual, "NativeFlowSpeedMultiplier", 1, .01f, 5, "Leak speed multiplier",
+                "Scale the base leak speed before applying random variation. In Obi mode, this scales the game's launch speed for timed leaks.");
+            Plugin.DripLifetime = Float(4, Residual, "PhysicalLifetimeSeconds", 0, 0, 600, "Leak attachment lifetime (s)",
+                "Age limit for leak strands attached to a character. Airborne and floor droplets have separate lifetimes. Obi sets the lifetime at launch. Set to 0 for no time limit.");
+            Plugin.NativeMaxParticles = Bind(4, Residual, "NativeFlowMaxParticlesPerOutlet", 400, "Leak particle limit per outlet",
+                "Count airborne, attached and settled particles. Original particles take priority over new contact and hanging strands.", new AcceptableValueRange<int>(1, 20000));
+            Plugin.ShareLeakageLimit = Bind(4, Residual, "ShareLimitAcrossCharacters", true, "Share leak limits across characters",
+                "Share particle and strand limits for each outlet type across all characters. Turn off to give each character separate limits.");
+            Plugin.DripOffsetX = Float(4, Residual, "PhysicalLocalOffsetX", 0, -.2f, .2f, "Leak outlet X offset (AL units)",
+                "Move the leak origin along the outlet's local X axis. An offset of 0.01 equals 1 mm.");
+            Plugin.DripOffsetY = Float(4, Residual, "PhysicalLocalOffsetY", 0, -.2f, .2f, "Leak outlet Y offset (AL units)",
+                "Move the leak origin along the outlet's local Y axis. An offset of 0.01 equals 1 mm.");
+            Plugin.DripOffsetZ = Float(4, Residual, "PhysicalLocalOffsetZ", 0, -.2f, .2f, "Leak outlet Z offset (AL units)",
+                "Move the leak origin along the outlet's local Z axis. An offset of 0.01 equals 1 mm.");
 
-            EmissionVariation.Angle = Float(11, Variation, "AngleDegrees", 30, 0, 180, "Maximum launch angle (degrees)", "Maximum deviation from each droplet's original launch direction. Applies to normal game fluid and residual leakage. Camera pour keeps its original trajectory. 0 disables angular variation.");
-            EmissionVariation.Speed = Float(11, Variation, "SpeedPercent", 20, 0, 100, "Launch speed variation (%)", "Random speed variation after any launch multiplier. Applies to normal game fluid and residual leakage; camera pour is excluded. 20 means 80% to 120% of that speed. 0 disables speed variation.");
+            SlimeMaterial.OriginalAppearance = Bind(10, Appearance, "UseOriginalGameAppearance", true, "Use original game appearance",
+                "Use the game's cooler colors for strands and its original fluid material in Obi mode. Enable native refraction for strands separately in group 12.");
+            SlimeMaterial.Transparency = Float(10, Appearance, "TransparencyPercent", 17.90393f, 0, 100, "3D fluid transparency (%)",
+                "Higher values make the fluid more transparent. Set to 100 to hide it. Native refraction in group 12 limits the effect of intermediate values.");
+            Plugin.GroundLifetime = Float(10, Appearance, "GroundLifetimeSeconds", 57.64192f, 0, 600, "Floor droplet lifetime (s)",
+                "Count from when each droplet settles on the floor. Changes apply to existing droplets using their original settling times. Set to 0 for no time limit.");
 
-            Plugin.GroundLifetime = Float(10, Appearance, "GroundLifetimeSeconds", 57.64192f, 0, 600, "Settled floor lifetime (seconds)", "Lifetime counted from each droplet settling on the floor, independent of its emission lifetime. 0 = no timed expiry. Changes apply to existing floor fluid using its original settling time. Particle limits and scene cleanup still apply.");
-            SlimeMaterial.Transparency = Float(10, Appearance, "TransparencyPercent", 30.567686f, 0, 100, "3D fluid transparency (%)", "0 = opaque; 100 = invisible. Applies immediately to moving, attached and settled fluid. Camera pour keeps its original appearance until surface contact. Cast shadows remain opaque regardless of this value.");
-            SlimeMaterial.OriginalAppearance = Bind(10, Appearance, "UseOriginalGameAppearance", false, "Use original game appearance", "Normal particle fluid: enabled uses the original-game style from 0.1.35 mirror mode; disabled keeps the 0.1.39 style, including its highlights. Switches existing fluid immediately. Transparency still applies. Camera-pour appearance is unchanged.");
-            // Retain prior values for appearance compatibility, including camera
-            // contacts. These retired controls are not shown in the menu.
-            SlimeMaterial.HighlightStrength = Hidden(10, Appearance, "SlimeHighlightStrength", 4.934498f, new AcceptableValueRange<float>(0, 10));
+            // Older materials and camera contacts still use these hidden values.
+            SlimeMaterial.HighlightStrength = Hidden(10, Appearance, "SlimeHighlightStrength", 0f, new AcceptableValueRange<float>(0, 10));
             SlimeMaterial.Mirror = Hidden(10, Appearance, "SlimeMirrorReflection", true);
             SlimeMaterial.MirrorStrength = Hidden(10, Appearance, "SlimeMirrorReflectionStrengthPercent", 100f, new AcceptableValueRange<float>(0, 100));
+
+            Plugin.KeepObiCollisions = Bind(10, Appearance, "KeepObiCollisionsEnabled", true, "Keep Obi collisions active",
+                "Keep fluid colliders aligned with visible characters during H scenes, conversations and ALMMD. Turn off to let the game manage collisions.");
             TrailPhysics.ConfigureSettings(
-                Float(10, Appearance, "SurfaceWidthPercent", 1, 1, 100, "Attached fluid thickness (%)", "Thickness of 3D fluid attached to or sliding over skin, clothes and hair. Lower values make it thinner. 100 = full reference thickness. Changes affect existing fluid immediately."),
-                Bind(10, Appearance, "AnchorRangeRatio", 1.2f, "Attachment reach (radius multiplier)", "Larger values keep moving droplets connected to the same attachment over a longer distance. Smaller values let new attachment points form sooner. Measured in multiples of the native fluid interaction radius. Wet trails follow the actual contact path."),
-                Bind(10, Appearance, "GroundPushThreshold", .02f, "Floor fluid settling threshold", "Higher values let floor fluid settle sooner; lower values keep it in simulation longer. Settling converts supported droplets to visible floor trails when neighboring particle forces fall below this value. 0 disables settling."));
+                Float(10, Appearance, "SurfaceWidthPercent", 1, 1, 100, "Obi surface thickness (%)",
+                    "Scale the thickness of Obi fluid on skin, clothing and hair. A value of 100 gives full thickness. Adjust strand width in group 12."),
+                Bind(10, Appearance, "AnchorRangeRatio", 1.2f, "Obi attachment range multiplier",
+                    "Multiply the Obi interaction radius to set how far a droplet can move before forming a new attachment."),
+                Bind(10, Appearance, "GroundPushThreshold", .02f, "Obi floor settling threshold",
+                    "Settle floor droplets when the push from nearby particles falls below this value. Higher values allow earlier settling. Set to 0 to disable settling."));
 
-            Plugin.BodyTrailWidth = Float(8, Flow, "BodyTrailWidthPercent", 18.34061f, 0, 200, "Skin and clothing trail width (%)", "Width of new wet marks from ordinary droplet contacts on the face, body and clothes. Camera pour uses the game's own marks on these surfaces. 100 = full reference brush width; 0 stops adding plugin marks. Existing marks keep their width.");
-            Plugin.HairFlow = Bind(8, Flow, "Hair", true, "Enable hair trails", "Paint and simulate surface flow where ordinary droplets or camera pour touch hair strands.");
-            Plugin.HairTrailWidth = Float(8, Flow, "HairTrailWidthPercent", 75.10918f, 0, 200, "Hair trail width (%)", "Width of new wet marks where ordinary droplets or camera pour touch hair. 100 = full reference brush width; 0 stops adding marks. Existing marks keep their width.");
-            Plugin.HairOpacity = Float(8, Flow, "HairOpacity", .3930131f, 0, 1, "Hair trail opacity", "Maximum opacity of flowing hair trails. Lower values are more transparent; 0 hides the trails. Fluid amount and flow speed are unchanged. Applies immediately.");
+            Plugin.SkinPaintRadius = Float(8, Flow, "SkinPaintRadius", .01f, 0, 2, "Skin trail radius (AL units)",
+                "Paint the face and body within this radius of a skin contact, including camera pours. A radius of 0.01 equals 1 mm. Set to 0 to stop new marks.");
+            Plugin.BodyTrailWidth = Float(8, Flow, "BodyTrailWidthPercent", 18.34061f, 0, 200, "Clothing trail width (%)",
+                "Scale the brush for new clothing marks. Use 100 for full width or 0 to stop new marks. Camera pours use the game's clothing marks.");
+            Plugin.HairFlow = Bind(8, Flow, "Hair", true, "Enable hair trails",
+                "Paint flowing trails where droplets or camera pours touch hair. Strand collisions with hair in group 11 also require this setting.");
+            Plugin.HairPaintRadius = Float(8, Flow, "HairPaintRadius", .02f, 0, 2, "Hair trail radius (AL units)",
+                "Paint hair within this radius of a hair contact, including camera pours. A radius of 0.01 equals 1 mm. Set to 0 to stop new marks.");
+            Plugin.HairOpacity = Float(8, Flow, "HairOpacity", .3930131f, 0, 1, "Hair trail opacity",
+                "Set the maximum opacity of hair trails from 0 to 1. A value of 0 hides trails while fluid continues to flow.");
 
-            Plugin.Arousal = Bind(6, Arousal, "Enabled", true, "Enable clothing wetness from arousal", "Apply the configured wetness and transparency to lower-front clothing when the character's H arousal gauge reaches the threshold.");
-            Plugin.Threshold = Float(6, Arousal, "GaugeThreshold", 70, 0, 100, "Arousal threshold (%)", "Apply the clothing settings when the character's native arousal gauge reaches this value.");
-            Plugin.ArousalInterval = Float(6, Arousal, "IntervalSeconds", 6, .1f, 300, "Clothing update interval (seconds)", "Time between clothing updates while the gauge is at or above the threshold.");
-            Plugin.ClothWet = Float(5, Clothing, "WetMinimum", .35f, 0, 1, "Clothing wetness after leakage or arousal", "On leakage or arousal wetness, raise the affected lower-front or lower-back clothing region to at least this wetness. Never lowers existing wetness.");
-            Plugin.ClothTransparency = Float(5, Clothing, "TransparencyMinimum", .15f, 0, 1, "Clothing transparency after leakage or arousal", "Minimum transparency for the affected clothing region. 0 adds no transparency and preserves the current value.");
-            Plugin.Debug = Bind(7, Diagnostics, "EventLogging", false, "Detailed event logging", "Log scene transitions, fluid creation, texture preservation and state cleanup. When disabled, retain only the load message and warnings or errors.");
+            Plugin.Arousal = Bind(6, Arousal, "Enabled", true, "Enable clothing wetness from arousal",
+                "Apply the wetness and transparency settings below to the front of the lower garment when arousal reaches the threshold in an H scene.");
+            Plugin.Threshold = Float(6, Arousal, "GaugeThreshold", 70, 0, 100, "Arousal threshold (%)",
+                "Start clothing updates when the character's arousal gauge reaches this level.");
+            Plugin.ArousalInterval = Float(6, Arousal, "IntervalSeconds", 6, .1f, 300, "Clothing update interval (s)",
+                "Wait this long between updates while arousal stays at or above the threshold.");
+            Plugin.ClothWet = Float(5, Clothing, "WetMinimum", .35f, 0, 1, "Minimum clothing wetness",
+                "Set the minimum wetness for clothing affected by leaks or arousal. Use 0 to leave wetness unchanged or 1 to fully wet the area.");
+            Plugin.ClothTransparency = Float(5, Clothing, "TransparencyMinimum", .15f, 0, 1, "Minimum clothing transparency",
+                "Set the minimum transparency for clothing affected by leaks or arousal. Use 0 to leave transparency unchanged or 1 for full transparency.");
+
+            Plugin.Debug = Bind(7, Diagnostics, "EventLogging", false, "Log detailed events",
+                "Log scene transitions, fluid creation, surface preservation and cleanup. The load message, warnings and errors remain visible when this is off.");
 
             RemoveObsolete(9, Game, "MaxConcurrentPerOutlet");
             RemoveObsolete(4, Residual, "NativeFlowMaxConcurrentPerOutlet");
@@ -113,15 +154,36 @@ internal static class Settings
             RemoveObsolete(4, Residual, "RadiusMeters");
             RemoveObsolete(6, Arousal, "Amount");
             RemoveObsolete(6, Arousal, "RadiusMeters");
+            RemoveObsolete(10, "10 Strand simulation", "WithdrawalSpeed");
             // These entries belong to removed settings from earlier releases.
             RemoveLegacy(4, "IncludeGamePhysicalFlows", Plugin.IncludeGameFlows);
             RemoveLegacy(8, "Clothes");
             RemoveLegacy(4, "PhysicalParticleCount");
             RemoveLegacy(4, "PhysicalParticleInterval");
             RemoveLegacy(4, "PhysicalDownwardSpeed");
+            StrandConfig.Configure(config);
+            // Migrate the former strand default only on the first load with
+            // regrowth. A later manual choice of 81 must survive a restart.
+            if (StrandConfig.UseStrands.Value && !WasSaved(StrandConfig.SplitFraction.Definition)
+                && Plugin.NativeMaxParticles.Value == 81)
+                Plugin.NativeMaxParticles.Value = (int)Plugin.NativeMaxParticles.DefaultValue;
             config.Save();
         }
         finally { config.SaveOnConfigSet = autoSave; }
+    }
+
+    internal static bool WasSaved(ConfigDefinition definition) => existing.Contains(definition);
+
+    // Binding consumes an orphaned key so it cannot reappear in the next save.
+    // Prefer a previously saved destination, even when it equals the default.
+    internal static void MoveFrom<T>(string oldSection, ConfigEntry<T> entry, T? previousDefault = null) where T : struct
+    {
+        var old = new ConfigDefinition(oldSection, entry.Definition.Key);
+        if (!existing.Contains(old)) return;
+        T value = config.Bind(old, previousDefault ?? (T)entry.DefaultValue).Value;
+        if (!WasSaved(entry.Definition) && (!previousDefault.HasValue || !value.Equals(previousDefault.Value)))
+            entry.Value = value;
+        config.Remove(old);
     }
 
     private static void RemoveObsolete(int oldGroup, string group, string key)

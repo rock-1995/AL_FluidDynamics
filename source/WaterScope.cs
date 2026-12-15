@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 using Character;
 using Il2CppInterop.Runtime;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class WaterScope
 {

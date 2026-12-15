@@ -1,6 +1,6 @@
 using UnityEngine;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // AL's hit mesh is skinned separately from Obi's collision-detection snapshot.
 // Its own bind-space weights keep a material point on the character between physics ticks.

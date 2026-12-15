@@ -4,7 +4,7 @@ using Obi;
 using UnityEngine;
 using N3 = System.Numerics.Vector3;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class EmissionVariation
 {

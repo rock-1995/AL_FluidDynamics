@@ -7,7 +7,7 @@ using HarmonyLib;
 using Parts = Character.HumanCloth.Define.TransparencyParts;
 using NativeDecal = AL.H.FFDecalProc;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class Patches
 {
@@ -25,6 +25,7 @@ internal static class Patches
         Hook(typeof(AL.H.UI.Option), nameof(AL.H.UI.Option.Initialize), after: nameof(OptionsReady));
         Hook(typeof(Counter), nameof(Counter.Add), after: nameof(CounterAfter));
         Hook(typeof(Human), nameof(Human.ChangeWet), nameof(Wet));
+        Hook(typeof(Human), nameof(Human.UpdateVisible), after: nameof(Visibility));
         Hook(typeof(Human), nameof(Human.ChangeSweat), nameof(Sweat));
         Hook(typeof(Human), nameof(Human.SetSiruFlags), nameof(Stain));
         Hook(typeof(HumanCloth), nameof(HumanCloth.ChangeWet), nameof(ClothWet));
@@ -43,6 +44,7 @@ internal static class Patches
         Hook(typeof(Manager.Game), nameof(Manager.Game.ReturnTitleForget), nameof(Title));
     }
     private static void FluidInitializing() => Runtime.LoadStage("native fluid initialization entered");
+    private static void Visibility(Human __instance) { try { CharacterVisibility.Observe(__instance); } catch (Exception ex) { Plugin.Error("Character visibility", ex); } }
     private static void FluidCanvasListReady() => Runtime.LoadStage("native decal instance wait passed");
     private static void OptionsReady() => Runtime.LoadStage("native H options initialized");
     private static void Title() { try { Runtime.Clear("title", false); Runtime.Transition.Reset(); } catch (Exception ex) { Plugin.Error("Title", ex); } }
@@ -104,7 +106,16 @@ internal static class Patches
     private static void Effect(FFEffects __instance) { try { CanvasStore.ApplyEffect(__instance); } catch (Exception ex) { Plugin.Error("Evaporation", ex); } }
     private static void ParametersBefore(Human human) { try { CanvasStore.BeforeNativeParameters(human); } catch (Exception ex) { Plugin.Error("Native parameters before", ex); } }
     private static void ParametersAfter(Human human) { try { CanvasStore.AfterNativeParameters(human); } catch (Exception ex) { Plugin.Error("Native parameters after", ex); } }
-    private static bool StopEmitter(ObiEmitterCtrl __instance) { try { return !PhysicsCarry.Stop(__instance); } catch (Exception ex) { Plugin.Error("StopEmitter", ex); return true; } }
+    private static bool StopEmitter(ObiEmitterCtrl __instance)
+    {
+        try
+        {
+            // ObiCtrl.Stop may release a mouth or withdrawal outlet directly.
+            StrandRuntime.CancelFlow(__instance.Pointer);
+            return !PhysicsCarry.Stop(__instance);
+        }
+        catch (Exception ex) { Plugin.Error("StopEmitter", ex); return true; }
+    }
     private static void GameStop(ObiEmitterCtrl __instance) { try { PhysicalDrips.GameStopped(__instance); } catch (Exception ex) { Plugin.Error("Game flow stop", ex); } }
     private static bool DisposeEmitter(ObiEmitterCtrl __instance)
     {

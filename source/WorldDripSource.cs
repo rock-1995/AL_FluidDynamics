@@ -5,7 +5,7 @@ using Obi;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // A world character can have a saved pregnancy residual before any H scene exists.
 // Clone the game's single semen solver branch, including its original surface renderer.
@@ -28,6 +28,13 @@ internal sealed class WorldDripSource
         return current;
     }
 
+    internal static (Vector3 offset, Quaternion rotation) ReadOutletPose()
+    {
+        var recipe = ReadTable<SiruObiInfoTable>("h/list/siru/obi/000_01.unity3d", "som_00", "lib000_01").Table[1][0].Info;
+        recipe.Initialize(.5f);
+        return (recipe.OffsetPos.Value, Quaternion.Euler(recipe.OffsetRot.Value));
+    }
+
     private WorldDripSource()
     {
         var recipe = ReadTable<SiruObiInfoTable>("h/list/siru/obi/000_01.unity3d", "som_00", "lib000_01").Table[1][0].Info;
@@ -46,14 +53,14 @@ internal sealed class WorldDripSource
             var nativeEmitter = prefab.GetComponentInChildren<ObiFluid>(true)._objPrefab[0];
             var nativeSolver = nativeEmitter.GetComponentInParent<ObiSolver>(true);
             Solver = Object.Instantiate(nativeSolver);
-            Solver.name = "FluidContinuity world solver";
+            Solver.name = "FluidDynamics world solver";
             NativeSlime.RegisterOrdinaryPool(Solver);
             var emitter = Solver.GetComponentInChildren<ObiEmitter>(true);
             Pool = new ObiFluid.PoolManager(new Il2CppReferenceArray<GameObject>(new[] { emitter.gameObject }));
 
             // The native controller reads this instance field only in its constructor.
             // Keep the table holder inactive for its entire lifetime so HScene never starts.
-            var holder = new GameObject("FluidContinuity withdrawal parameters");
+            var holder = new GameObject("FluidDynamics withdrawal parameters");
             holder.SetActive(false);
             holder.transform.SetParent(Solver.transform, false);
             lookup = holder.AddComponent<HScene>();

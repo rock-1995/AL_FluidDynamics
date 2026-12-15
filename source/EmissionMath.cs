@@ -1,6 +1,6 @@
 using System.Numerics;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class EmissionMath
 {

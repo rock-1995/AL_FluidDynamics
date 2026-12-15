@@ -4,7 +4,7 @@ using HarmonyLib;
 using Obi;
 using UnityEngine;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // One entry follows a droplet from its native slot to its attached display.
 // Native actor indices can swap during recycling, so key by solver slot instead.
@@ -52,8 +52,8 @@ internal sealed class ParticleBudget
     internal void Begin(ObiEmitterCtrl ctrl)
     {
         Bind(ctrl);
-        foreach (var info in ctrl._emitterInfos)
-            owners[info.Emitter.Pointer].Remaining = (int)info.Emitter.emitterBlueprint.capacity;
+        for (int i = 0; i < ctrl._emitterInfos.Length; i++)
+            owners[ctrl._emitterInfos[i].Emitter.Pointer].Remaining = ctrl._parameterInfos[0].Params[i].Num;
     }
 
     internal static void Unbind(ObiEmitterCtrl ctrl)
@@ -162,6 +162,13 @@ internal sealed class ParticleBudget
             }
             Release(particle);
         }
+    }
+
+    internal void RetireAttached()
+    {
+        foreach (var particle in particles)
+            if (particle.Pin != null) particle.Pin.Alive = false;
+        ForgetAll();
     }
 
     internal void ForgetAll()

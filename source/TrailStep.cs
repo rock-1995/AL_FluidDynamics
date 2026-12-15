@@ -1,6 +1,6 @@
 using System.Numerics;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // One native collision-detection interval. Indices are solver slots, not emitter ordinals.
 internal sealed class TrailStep

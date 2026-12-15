@@ -5,17 +5,28 @@ using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using Obi;
 using UnityEngine;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class PhysicalDrips
 {
+    private readonly record struct AssetKey(string Bundle, string Asset, string Manifest)
+    {
+        internal AssetKey(AssetBundleInfo value) : this(value.Bundle, value.Asset, value.Manifest) { }
+    }
+    private readonly record struct GameRecipe(IntPtr Pool, IntPtr Pattern, AssetKey Blueprint, AssetKey Collision,
+        float Lifespan, float RandomVelocity, float ShapeRadius, float ParticleRadius)
+    {
+        internal GameRecipe(ObiEmitterCtrl source, SetupInfo setup) : this(source._poolManager.Pointer,
+            source._parameterInfos.Pointer, new(setup.EmitterInfo), new(setup.CollisionInfo),
+            setup.Lifespan, setup.RandomVelocity, setup.ShapeRadius, setup.ParticleRadius) { }
+    }
     private sealed class Flow
     {
         internal ObiEmitterCtrl Ctrl;
         internal double Started;
         internal Transform GameAnchor;
         internal IntPtr GameSource;
-        internal ObiEmitterCtrl Original;
+        internal GameRecipe Recipe;
         internal bool Reported, Playing;
     }
     private sealed class Outlet
@@ -23,7 +34,7 @@ internal static class PhysicalDrips
         internal PersonState Person;
         internal int Route;
         internal float PendingScale;
-        internal bool MissingReported;
+        internal bool MissingReported, Hidden;
         internal Transform Anchor;
         internal Vector3 Offset;
         internal Quaternion Rotation;
@@ -51,6 +62,16 @@ internal static class PhysicalDrips
     private static readonly Dictionary<IntPtr, Configuration> configurations = new();
     internal static void ForgetConfiguration(ObiEmitterCtrl ctrl) => configurations.Remove(ctrl.Pointer);
     internal static bool HasResources => Outlets.Values.Any(d => (d.Pool != null && d.World == null) || d.GameFlows.Count > 0);
+    internal static bool KeepsLoaded(ObiSolver solver)
+    {
+        if (solver == null) return false;
+        foreach (var outlet in Outlets.Values)
+            foreach (var flow in outlet.Flows)
+                if (flow.Ctrl._emitterInfos != null)
+                    foreach (var info in flow.Ctrl._emitterInfos)
+                        if (info.Emitter != null && info.Emitter.isLoaded && info.Emitter.solver == solver) return true;
+        return false;
+    }
     private static Outlet GetOutlet(PersonState person, int route)
     {
         if (!Outlets.TryGetValue((person, route), out var outlet))
@@ -60,6 +81,7 @@ internal static class PhysicalDrips
     internal static void Prepare(PersonState person, int route)
     {
         if (!Plugin.ParticlesActive || Plugin.NativeAmount.Value == 0) return;
+        if (StrandRuntime.SelectMode()) { StrandRuntime.Remember(person, route); return; }
         var d = GetOutlet(person, route);
         if (d.World != null) return;
         if (d.Pool != null) return;
@@ -79,7 +101,7 @@ internal static class PhysicalDrips
             d.Pattern = source._parameterInfos;
             d.Offset = origin.InverseTransformPoint(source._parent.position);
             d.Rotation = Quaternion.Inverse(origin.rotation) * source._parent.rotation;
-            d.Anchor = new GameObject("FluidContinuity native outlet").transform;
+            d.Anchor = new GameObject("FluidDynamics native outlet").transform;
             d.Anchor.SetParent(Runtime.Root, false);
             d.Anchor.SetPositionAndRotation(source._parent.position, source._parent.rotation);
             d.Pool = source._poolManager;
@@ -100,7 +122,7 @@ internal static class PhysicalDrips
 
     internal static void PrepareForExit()
     {
-        if (!Plugin.ParticlesActive) return;
+        if (!Plugin.ParticlesActive || StrandRuntime.SelectMode()) return;
         // An inside event can be immediately followed by H teardown, before
         // LateUpdate had a chance to construct even the first residual slot.
         // Keep one usable controller before the native resource table disappears.
@@ -117,7 +139,7 @@ internal static class PhysicalDrips
     {
         // Dispose destroys its parent GameObject: each controller must own a child,
         // never the shared outlet anchor or another controller's attachment.
-        var ownedParent = new GameObject("FluidContinuity native emitter anchor").transform;
+        var ownedParent = new GameObject("FluidDynamics native emitter anchor").transform;
         ownedParent.SetParent(anchor, false);
         ObiEmitterCtrl ctrl = null;
         try
@@ -141,7 +163,8 @@ internal static class PhysicalDrips
         try
         {
             var settings = new Configuration(template.Pointer, amount, speed, lifetime);
-            if (configurations.TryGetValue(ctrl.Pointer, out var previous) && previous.Template == settings.Template &&
+            bool configured = configurations.TryGetValue(ctrl.Pointer, out var previous);
+            if (configured && previous.Template == settings.Template &&
                 previous.Amount == amount && previous.Speed == speed)
             {
                 if (previous.Lifetime != lifetime)
@@ -171,7 +194,10 @@ internal static class PhysicalDrips
                 var emitter = infos[i].Emitter;
                 if (emitter == null || emitter.emitterBlueprint == null) throw new InvalidOperationException("Native constructor returned an emitter without its blueprint.");
                 uint capacity = (uint)patterns[0].Params[i].Num;
-                if (emitter.emitterBlueprint.capacity != capacity)
+                // Once configured, retain spare slots when a later emission is
+                // smaller. Reloading an Obi actor also rebuilds its render
+                // buffers; the emission budget controls the actual count.
+                if (emitter.emitterBlueprint.capacity < capacity || (!configured && emitter.emitterBlueprint.capacity != capacity))
                 {
                     if (emitter.solver?.simulationInFlight == true) emitter.solver.CompleteSimulation();
                     emitter.enabled = false;
@@ -187,9 +213,11 @@ internal static class PhysicalDrips
     }
     internal static void Request(PersonState person, int route, float scale)
     {
-        if (!Plugin.ParticlesActive || Plugin.NativeAmount.Value == 0 || scale <= 0) return;
+        if (!Plugin.ParticlesActive || !Runtime.Shown(person.Human) || Plugin.NativeAmount.Value == 0 || scale <= 0) return;
+        if (StrandRuntime.SelectMode()) { StrandRuntime.Leak(person, route, scale); return; }
         Prepare(person, route);
         var d = Outlets[(person, route)];
+        d.Hidden = false;
         if (d.Pool == null && route == 0 && PregnancyResidual.Enabled)
         {
             var world = WorldDripSource.Get();
@@ -198,7 +226,7 @@ internal static class PhysicalDrips
             d.Pattern = world.Pattern;
             d.Offset = world.Offset;
             d.Rotation = world.Rotation;
-            d.Anchor = new GameObject("FluidContinuity native outlet").transform;
+            d.Anchor = new GameObject("FluidDynamics native outlet").transform;
             d.Anchor.SetParent(world.Solver.transform, false);
         }
         d.PendingScale = scale;
@@ -208,13 +236,18 @@ internal static class PhysicalDrips
         var outlet = GetOutlet(person, route);
         var anchor = source._parent;
         var settings = recipe.Info.Param;
+        var key = new GameRecipe(source, settings.SetupInfo);
         var flow = outlet.GameFlows.Find(f => !f.Playing && f.Ctrl._cancellation == null &&
-            f.Ctrl._parent != null && f.Original?.Pointer == source.Pointer && f.GameAnchor == anchor);
+            f.Ctrl._parent != null && f.Recipe == key);
         if (flow == null)
             flow = new Flow { Ctrl = CreateController(source._scene, settings.EmitterPtn.Asset, source._poolManager, Runtime.Root,
                 settings.SetupInfo, source._parameterInfos, Plugin.GameAmount.Value, Plugin.GameSpeed.Value, Plugin.GameLifetime.Value),
-                GameAnchor = anchor, GameSource = source.Pointer, Original = source };
+                Recipe = key };
         else Configure(flow.Ctrl, source._parameterInfos, Plugin.GameAmount.Value, Plugin.GameSpeed.Value, Plugin.GameLifetime.Value);
+        // Native action changes replace their controller and anchor even for
+        // the same recipe. Rebind the completed independent controller.
+        flow.GameAnchor = anchor;
+        flow.GameSource = source.Pointer;
         var ctrl = flow.Ctrl;
         try
         {
@@ -247,6 +280,7 @@ internal static class PhysicalDrips
 
     internal static void GameStopped(ObiEmitterCtrl source)
     {
+        StrandRuntime.Stop(source.Pointer);
         foreach (var outlet in Outlets.Values)
             foreach (var flow in outlet.GameFlows)
                 if (flow.GameSource == source.Pointer && flow.Ctrl._cancellation != null)
@@ -260,6 +294,7 @@ internal static class PhysicalDrips
 
     private static void TickGame(Outlet outlet)
     {
+        bool idle = false;
         for (int i = outlet.GameFlows.Count - 1; i >= 0; --i)
         {
             var flow = outlet.GameFlows[i];
@@ -268,8 +303,9 @@ internal static class PhysicalDrips
                 if (flow.Ctrl._cancellation != null) { FollowGame(flow); continue; }
                 if (flow.Playing && Count(flow.Ctrl) > 0) continue;
                 flow.Playing = false;
-                if (flow.GameAnchor != null && !outlet.GameFlows.Skip(i + 1).Any(f => !f.Playing &&
-                    f.GameAnchor == flow.GameAnchor && f.GameSource == flow.GameSource)) continue;
+                // Keep only the most recent idle controller for this outlet.
+                // Its old native anchor may already have been destroyed.
+                if (!idle) { idle = true; continue; }
                 flow.Ctrl.Dispose();
             }
             else if (flow.Ctrl._parent != null) UnityEngine.Object.Destroy(flow.Ctrl._parent.gameObject);
@@ -279,10 +315,14 @@ internal static class PhysicalDrips
     internal static void Tick()
     {
         if (!Plugin.ParticlesActive) return;
+        if (StrandRuntime.SelectMode()) { StrandRuntime.Schedule(); return; }
         TrimBudgets();
         bool constructed = false;
         foreach (var d in Outlets.Values)
         {
+            bool shown = Runtime.Shown(d.Person.Human);
+            if (shown) d.Hidden = false;
+            else if (!d.Hidden) Hide(d);
             TickGame(d);
             if (d.World != null && d.World.Solver == null)
             {
@@ -315,7 +355,7 @@ internal static class PhysicalDrips
             }
             if (!Plugin.Leak.Value || Plugin.NativeAmount.Value == 0) { d.PendingScale = 0; continue; }
             if (d.Pool == null && d.PendingScale == 0 && d.Flows.Count == 0) continue;
-            if (!Runtime.Alive(d.Person.Human) || d.Person.Human.IsReloading || !d.Person.Human.Component.gameObject.activeInHierarchy) continue;
+            if (!shown || d.Person.Human.IsReloading) continue;
             if (d.World == null && !idle) Prepare(d.Person, d.Route);
             if (!constructed && d.World == null && !idle &&
                 d.Source?._scene != null && !d.Source._scene.IsDisposed && !d.Source._scene.IsEnded)
@@ -391,6 +431,28 @@ internal static class PhysicalDrips
         flow.Playing = false;
     }
 
+    private static void Hide(Outlet outlet)
+    {
+        outlet.Hidden = true;
+        outlet.PendingScale = 0;
+        foreach (var flow in outlet.Flows)
+        {
+            if (flow.Ctrl._cancellation is { IsCancellationRequested: false } token) token.Cancel();
+            var infos = flow.Ctrl._emitterInfos;
+            for (int i = 0; infos != null && i < infos.Length; i++)
+            {
+                var emitter = infos[i].Emitter;
+                if (emitter != null && emitter.speed != 0) emitter.speed = 0;
+            }
+        }
+    }
+    internal static void Hide(PersonState person)
+    {
+        StrandRuntime.Hide(person);
+        for (int route = 0; route < 2; route++)
+            if (Outlets.TryGetValue((person, route), out var outlet)) Hide(outlet);
+    }
+
     private static int Count(ObiEmitterCtrl ctrl)
     {
         int count = 0;
@@ -400,6 +462,7 @@ internal static class PhysicalDrips
     }
     internal static void Wash(PersonState person)
     {
+        StrandRuntime.Wash(person);
         for (int route = 0; route < SharedLeakageBudgets.Length; route++)
         {
             if (!Outlets.TryGetValue((person, route), out var outlet)) continue;
@@ -410,9 +473,16 @@ internal static class PhysicalDrips
     }
     internal static void Clear()
     {
-        ClearGame();
+        StrandRuntime.Clear();
+        ClearLegacy();
+    }
+    internal static void ClearLegacy()
+    {
+        ClearLegacyGame();
         foreach (var d in Outlets.Values)
         {
+            d.GameBudget.RetireAttached();
+            d.LeakageBudget.RetireAttached();
             if (d.World != null && d.World.Solver == null) continue;
             foreach (var flow in d.Flows)
             {
@@ -427,6 +497,11 @@ internal static class PhysicalDrips
         WorldDripSource.Clear();
     }
     internal static void ClearGame()
+    {
+        StrandRuntime.ClearGame();
+        ClearLegacyGame();
+    }
+    private static void ClearLegacyGame()
     {
         foreach (var outlet in Outlets.Values)
         {

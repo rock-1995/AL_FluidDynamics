@@ -2,7 +2,7 @@ using Obi;
 using Unity.Mathematics;
 using UnityEngine;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // Work with the registered Obi geometry. PhysX ClosestPoint cannot project onto AL's
 // non-convex body meshes, and querying only contacts of P would miss a nearer floor.

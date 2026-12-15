@@ -5,13 +5,12 @@ using Obi;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class WearSurfaces
 {
     // Total collision budget for one character, shared by every native hair slot.
     internal const int HairFaceBudget = 1024;
-    internal const float HairStampRadiusScale = 1f / 3f;
     private sealed class Item
     {
         internal GameObject Root;
@@ -34,12 +33,12 @@ internal static class WearSurfaces
         internal bool Failed;
         private float nextShape;
         internal bool Visible => Source != null && Source.enabled && !Source.forceRenderingOff &&
-            Source.gameObject.activeInHierarchy && Plugin.HairFlow.Value;
+            Source.gameObject.activeInHierarchy && Person.Human.VisibleAll && Plugin.HairFlow.Value;
 
         internal void Prepare()
         {
             PrepareGeometry();
-            ContactObject = new GameObject("FluidContinuity low-poly contact");
+            ContactObject = new GameObject("FluidDynamics low-poly contact");
             ContactObject.SetActive(false);
             ContactObject.layer = 2; // Ignore Raycast in Unity. Obi has its own filter.
             ContactObject.transform.SetParent(Source.transform, false);
@@ -107,7 +106,7 @@ internal static class WearSurfaces
         }
         internal void Land(Vector3 point, float radius, float film)
         {
-            if (radius <= 0 || Failed || !Visible || !EnsureLayer()) return;
+            if (radius <= 0 || Failed || !Visible || Source.bounds.SqrDistance(point) > radius * radius || !EnsureLayer()) return;
             PaintStroke(point, point, radius, Color.white, film + CanvasStore.RetainedVolume(Layer.Simulator));
         }
         internal void PaintStroke(Vector3 from, Vector3 point, float radius, Color color, float amount)
@@ -155,19 +154,38 @@ internal static class WearSurfaces
     internal static bool OwnsHairCollider(ObiColliderBase collider) => collider != null && ByCollider.ContainsKey(collider.Pointer);
     internal static Renderer VisibleRenderer(ObiColliderBase collider) =>
         ByCollider.TryGetValue(collider.Pointer, out var target) ? target.Source : null;
-    internal static void WetAdhesion(ObiSolver solver, ObiColliderBase owner, Vector3 from, Vector3 point, float radius, bool nativeContact, bool landed, bool slime)
+    internal static void CollectStrandSurfaces()
+    {
+        foreach (var item in Items.Values)
+        {
+            if (!StrandCollision.Available(item.Person)) continue;
+            foreach (var target in item.Targets)
+                StrandCollision.Add(target.Source, item.Person, false, target);
+        }
+    }
+
+    internal static void WetAdhesion(ObiSolver solver, ObiColliderBase owner, Vector3 point, bool nativeContact, bool landed)
     {
         if (!ByCollider.TryGetValue(owner.Pointer, out var target)) return;
-        if (slime) radius *= Plugin.HairBrushScale;
         // A registered solver already feeds native hair contacts into QueueStrokes.
         bool queued = nativeContact && Solvers.ContainsKey(solver.Pointer);
-        bool moving = !from.Equals(point);
-        float stamp = radius * 2 * HairStampRadiusScale;
-        if (!queued && (moving || !landed))
-            target.PaintStroke(from, point, moving ? TrailPhysics.StrokeRadius(radius) : stamp, Color.white, .16f);
-        if (landed) target.Land(point, stamp, queued || moving ? 0 : .16f);
+        if (!queued || landed) PaintArea(target, point, queued ? 0 : .16f, landed);
     }
-    internal static bool IsFilmRenderer(Renderer renderer) => renderer.name == "FluidContinuity hair film";
+    internal static void PaintArea(Target hit, Vector3 point, float film, bool landed)
+    {
+        float radius = Plugin.HairPaintRadius.Value;
+        if (radius <= 0) return;
+        // The collider determines the material family and character. A nearby
+        // skin canvas never participates in a hair contact, even inside the sphere.
+        foreach (var item in Items.Values)
+        {
+            if (item.Person != hit.Person) continue;
+            foreach (var target in item.Targets)
+                if (landed) target.Land(point, radius, film);
+                else target.PaintStroke(point, point, radius, Color.white, film);
+        }
+    }
+    internal static bool IsFilmRenderer(Renderer renderer) => renderer.name == "FluidDynamics hair film";
     private static readonly Dictionary<string,RenderTexture> Saved = new();
     private static readonly HashSet<string> ExitLayers = new();
     internal static void CaptureHExit(PersonState person, Human human)
@@ -186,16 +204,14 @@ internal static class WearSurfaces
     {
         internal ObiSolver Solver;
         internal Dictionary<(Target target, int particle), (Vector3 local, float life)> Previous = new(), Current = new();
-        internal Dictionary<(Target target, Vector3Int cell, bool slime), ContactCell> Cells = new(), LastCells = new();
-        internal readonly List<(Target target, Vector3 point, int particle)> Neighbors = new();
+        internal readonly Dictionary<(Target target, Vector3Int cell), ContactCell> Cells = new();
     }
     private struct ContactCell
     {
-        internal Vector3 Sum, Fresh, From;
-        internal int Count, NewCount, Sliding, Particle;
-        internal float Radius, Reach, StrokeRadius;
+        internal Vector3 Fresh;
+        internal int NewCount;
     }
-    private readonly record struct Stroke(Target Target, Vector3 From, Vector3 To, float Radius, float Amount);
+    private readonly record struct Stroke(Target Target, Vector3 To, float Amount);
     private static readonly Dictionary<IntPtr,ContactHistory> Solvers = new();
     private static readonly List<Stroke> Hits = new();
     private static readonly List<IntPtr> deadSolvers = new();
@@ -339,18 +355,16 @@ internal static class WearSurfaces
             history.Cells.Clear();
             var handles = ObiColliderWorld.GetInstance().colliderHandles;
             int handleCount = handles.Count;
-            var owners = solver.particleToActor;
             var simplices = solver.simplices;
             var simplexCounts = solver.simplexCounts;
             var radii = solver.principalRadii;
             var lifetimes = solver.life;
-            var materials = solver.fluidMaterials;
             var matrix = solver.transform.localToWorldMatrix;
             float solverScale = matrix.MultiplyVector(Vector3.right).magnitude;
             int colliderIndex = -1;
             Target target = null;
             Transform transform = null;
-            float cellSize = 0, worldStep = 0;
+            float cellSize = 0;
             for (int i = 0, count = contacts.count; i < count; i++)
             {
                 var contact = contacts[i];
@@ -365,9 +379,7 @@ internal static class WearSurfaces
                         continue;
                     }
                     transform = target.Source.transform;
-                    var scale = transform.lossyScale;
                     cellSize = target.Geometry.CellSize;
-                    worldStep = cellSize * MathF.Max(MathF.Abs(scale.x), MathF.Max(MathF.Abs(scale.y), MathF.Abs(scale.z)));
                 }
                 if (target == null) continue;
                 int start = simplexCounts.GetSimplexStartAndSize(contact.bodyA, out _);
@@ -376,24 +388,15 @@ internal static class WearSurfaces
                 if (contact.distance > grain) continue;
                 var particle = (target, index);
                 if (current.ContainsKey(particle)) continue;
-                float radius = MathF.Max(worldStep * .32f, MathF.Max(grain * 2f, .0001f));
                 var point = matrix.MultiplyPoint3x4((Vector3)contact.pointB);
-                var outside = matrix.MultiplyVector((Vector3)contact.normal).normalized;
-                var local = transform.InverseTransformPoint(point + outside * (worldStep * .25f));
+                var local = transform.InverseTransformPoint(point);
                 float life = lifetimes[index];
-                bool slime = AdhesionSolver.IsSlimeSource(owners[index]?.actor?.Pointer ?? IntPtr.Zero);
-                var key = (target, Vector3Int.FloorToInt(local / cellSize / .32f), slime);
+                var key = (target, Vector3Int.FloorToInt(local / cellSize / .32f));
                 history.Cells.TryGetValue(key, out var cell);
-                cell.Sum += local;
-                cell.Count++;
-                cell.Particle = cell.Count == 1 ? index : -1;
-                cell.Radius = Math.Max(cell.Radius, radius);
-                cell.StrokeRadius = Math.Max(cell.StrokeRadius, TrailPhysics.StrokeRadius(grain));
-                float reach = Math.Min(radius * 2, materials[index].x * solverScale);
-                cell.Reach = Math.Max(cell.Reach, reach);
+                float step = TrailPhysics.StrokeRadius(grain);
                 bool continuing = history.Previous.TryGetValue(particle, out var previous) && life <= previous.life;
                 float travel = continuing ? transform.TransformVector(local - previous.local).sqrMagnitude : 0;
-                if (continuing && travel < cell.StrokeRadius * cell.StrokeRadius)
+                if (continuing && travel < step * step)
                 {
                     current[particle] = (previous.local, life);
                 }
@@ -402,12 +405,10 @@ internal static class WearSurfaces
                     current[particle] = (local, life);
                     cell.Fresh += local;
                     cell.NewCount++;
-                    if (continuing) { cell.From += previous.local; cell.Sliding++; }
                 }
                 history.Cells[key] = cell;
             }
             QueueStrokes(history);
-            (history.Cells, history.LastCells) = (history.LastCells, history.Cells);
             history.Current = history.Previous;
             history.Previous = current;
         }
@@ -415,51 +416,10 @@ internal static class WearSurfaces
     }
     private static void QueueStrokes(ContactHistory history)
     {
-        if (!history.Cells.Values.Any(c => c.NewCount > 0)) return;
-        var neighbors = history.Neighbors;
-        neighbors.Clear();
-        void Collect(Dictionary<(Target target, Vector3Int cell, bool slime), ContactCell> cells)
-        {
-            foreach (var (key, cell) in cells)
-                if (key.Item1.Source != null)
-                    neighbors.Add((key.Item1, key.Item1.Source.transform.TransformPoint(cell.Sum / cell.Count), cell.Particle));
-        }
-        Collect(history.LastCells);
-        Collect(history.Cells);
-        neighbors.Sort((a,b) => a.point.x.CompareTo(b.point.x));
         foreach (var (key, cell) in history.Cells)
         {
             if (cell.NewCount == 0) continue;
-            var target = key.Item1;
-            var transform = target.Source.transform;
-            var local = cell.Fresh / cell.NewCount;
-            var world = transform.TransformPoint(local);
-            var neighbor = local;
-            float best = cell.Reach * cell.Reach;
-            int lo = 0, hi = neighbors.Count;
-            while (lo < hi)
-            {
-                int mid = lo + (hi - lo) / 2;
-                if (neighbors[mid].point.x < world.x - cell.Reach) lo = mid + 1; else hi = mid;
-            }
-            bool joined = false;
-            for (int i = lo; i < neighbors.Count && neighbors[i].point.x <= world.x + cell.Reach; i++)
-            {
-                var other = neighbors[i];
-                if (other.target != target || (cell.Particle >= 0 && cell.Particle == other.particle)) continue;
-                float d = (other.point - world).sqrMagnitude;
-                if (d <= 1e-10f || d >= best) continue;
-                neighbor = transform.InverseTransformPoint(other.point);
-                best = d; joined = true;
-            }
-            float scale = key.slime ? Plugin.HairBrushScale : 1f;
-            float radius = (cell.Count > 1 ? cell.Radius : cell.Radius * HairStampRadiusScale) * scale;
-            float strokeRadius = cell.StrokeRadius * scale;
-            float amount = Mathf.Min(1, .16f * cell.NewCount);
-            if (cell.Sliding > 0)
-                Hits.Add(new(target, cell.From / cell.Sliding, local, strokeRadius, joined ? amount * .5f : amount));
-            if (joined || cell.Sliding == 0)
-                Hits.Add(new(target, neighbor, local, joined ? strokeRadius : radius, cell.Sliding > 0 ? amount * .5f : amount));
+            Hits.Add(new(key.target, cell.Fresh / cell.NewCount, Mathf.Min(1, .16f * cell.NewCount)));
         }
     }
     internal static void Tick()
@@ -467,6 +427,7 @@ internal static class WearSurfaces
         if (!Plugin.ParticlesActive) return;
         if (!Plugin.HairFlow.Value) { if (Items.Count + Solvers.Count + Saved.Count > 0) Clear(); return; }
         deadSolvers.Clear(); liveBounds.Clear(); participants.Clear();
+        bool alwaysOn = ObiCollisionMode.AlwaysOn;
         bool haveLive = false;
         foreach (var pair in Solvers)
         {
@@ -489,7 +450,7 @@ internal static class WearSurfaces
             foreach (var target in item.Targets)
                 try
                 {
-                    bool near = inCast;
+                    bool near = inCast || alwaysOn;
                     if (!near && target.Source != null && liveBounds.Count > 0)
                     {
                         var bounds = target.Source.bounds;
@@ -506,9 +467,7 @@ internal static class WearSurfaces
             try
             {
                 var transform = target.Source.transform;
-                var point = target.Geometry.SurfacePoint(transform.TransformPoint(hit.To));
-                var from = hit.From.Equals(hit.To) ? point : target.Geometry.SurfacePoint(transform.TransformPoint(hit.From));
-                target.PaintStroke(from, point, hit.Radius, Color.white, hit.Amount);
+                PaintArea(target, transform.TransformPoint(hit.To), hit.Amount, false);
             }
             catch (Exception ex) { Plugin.Error("Paint contact " + target.Key, ex); }
         }

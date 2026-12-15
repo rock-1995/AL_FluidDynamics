@@ -1,4 +1,4 @@
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // Pure scheduling/event rules shared with the executable regression tests.
 internal static class Rules

@@ -10,7 +10,7 @@ using Cysharp.Threading.Tasks;
 using Il2CppInterop.Runtime;
 using Obi;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class MassageScope
 {
@@ -68,6 +68,7 @@ internal static class MassageScope
         StaticStains.Refresh();
         WearSurfaces.Suspend();
         AdhesionSolver.SuspendForMassage();
+        StrandRenderer.Hide();
         if (Plugin.Debug.Value) Plugin.Trace("Native liquid mode: original effects restored; plugin updates suspended.");
     }
 

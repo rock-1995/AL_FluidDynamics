@@ -1,11 +1,12 @@
 using Obi;
 using UnityEngine;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // Burst normally builds the fluid mesh and submits it in the same Render call.
-// For an unchanged floor use that same batch mesh, bounds, materials and shader
+// For unchanged deposits use that same batch mesh, bounds, materials and shader
 // inputs. Obi's camera volume/surface passes still have their original batches.
+// Body attachments qualify only when every sampled position is exactly equal.
 internal sealed class GroundMesh
 {
     private readonly record struct Geometry(float Voxel, float Iso, uint Descent, float DescentIso,
@@ -15,13 +16,15 @@ internal sealed class GroundMesh
             p.descentIsosurface, p.descentSpeed, p.smoothingIterations, p.smoothingIntensity, p.bevel);
     }
     private Geometry settings;
+    private float surfaceWidth;
     private readonly List<(AdhesionSolver.Pin pin, Vector3 position)> inputs = new();
     private readonly List<Mesh> batches = new();
     private readonly MaterialPropertyBlock properties = new();
 
-    internal void Remember(ObiSolver solver, ObiFluidRenderingPass pass, List<AdhesionSolver.Pin> pins)
+    internal void Remember(ObiSolver solver, ObiFluidRenderingPass pass, List<AdhesionSolver.Pin> pins, float width)
     {
         settings = Geometry.Of(pass);
+        surfaceWidth = width;
         inputs.Clear();
         foreach (var pin in pins) inputs.Add((pin, pin.World));
         batches.Clear();
@@ -33,9 +36,9 @@ internal sealed class GroundMesh
         }
     }
 
-    internal bool SubmitIfUnchanged(ObiSolver solver, ObiFluidRenderingPass pass, List<AdhesionSolver.Pin> pins)
+    internal bool SubmitIfUnchanged(ObiSolver solver, ObiFluidRenderingPass pass, List<AdhesionSolver.Pin> pins, float width)
     {
-        if (inputs.Count != pins.Count || batches.Count == 0 || settings != Geometry.Of(pass)) return false;
+        if (inputs.Count != pins.Count || batches.Count == 0 || surfaceWidth != width || settings != Geometry.Of(pass)) return false;
         for (int i = 0; i < inputs.Count; i++)
         {
             var (previous, p) = inputs[i];

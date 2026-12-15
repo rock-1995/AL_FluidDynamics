@@ -5,7 +5,7 @@ using BepInEx.Unity.IL2CPP.Hook;
 using Cysharp.Threading.Tasks;
 using Il2CppInterop.Runtime;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // Windows x64: UniTask (16 bytes) returns through a hidden first argument;
 // Parameter (48 bytes) is passed by address; CancellationToken (8 bytes) is

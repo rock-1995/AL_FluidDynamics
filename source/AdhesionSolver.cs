@@ -4,7 +4,7 @@ using Unity.Mathematics;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // Independent material-point solver. Its only position input is the drawn face.
 // An Obi backend is used as storage for the game's surface mesher. It never
@@ -18,7 +18,7 @@ internal static class AdhesionSolver
         internal Vector3 World;
         internal float Smoothing;
         internal int Filter, Phase;
-        internal bool Alive = true, OnFloor;
+        internal bool Alive = true, Visible = true, OnFloor;
         internal double Expires, SettledAt;
         internal ParticleBudget.Particle BudgetParticle;
         internal bool IsExpired(double now) => OnFloor
@@ -32,7 +32,8 @@ internal static class AdhesionSolver
             { ParticleBudget.Release(BudgetParticle); return Alive = false; }
             if (revision == VisibleSurface.Revision) return true;
             revision = VisibleSurface.Revision;
-            if (Face.Read(out var next)) World = next;
+            Visible = Face.Read(out var next);
+            if (Visible) World = next;
             else Alive = Face.Exists;
             if (!Alive) ParticleBudget.Release(BudgetParticle);
             return Alive;
@@ -188,6 +189,7 @@ internal static class AdhesionSolver
         var mesher = emitter.GetComponent<ObiFluidSurfaceMesher>();
         if (!Plugin.ParticlesActive || mesher == null || emitter.emitterBlueprint == null) return;
         var pass = CameraPour.SurfacePass(mesher);
+        if (StrandRuntime.Enabled && NativeSlime.FromOrdinaryPool(pass)) return;
         if (!SlimeMaterial.Matches(pass) || displays.ContainsKey(pass.Pointer) || prepared.ContainsKey(pass.Pointer) || !queued.Add(pass.Pointer)) return;
         preparation.Enqueue(emitter);
     }
@@ -294,7 +296,9 @@ internal static class AdhesionSolver
             if (source.Redirected && source.Mesher != null &&
                 (source.Mesher.pass == null || !displays.ContainsKey(source.Mesher.pass.Pointer)))
             { source.Mesher.enabled = true; source.Redirected = false; }
-        foreach (var key in sources.Where(pair => pair.Value.Mesher == null).Select(pair=>pair.Key).ToArray())
+        expired.Clear();
+        foreach (var pair in sources) if (pair.Value.Mesher == null) expired.Add(pair.Key);
+        foreach (var key in expired)
             sources.Remove(key);
     }
 
@@ -307,6 +311,7 @@ internal static class AdhesionSolver
         private readonly ObiEmitterBlueprintBase blueprint;
         private readonly List<ObiEmitter> pages = new();
         private readonly List<(Vector3 position, Appearance visual)> points = new();
+        private readonly List<Pin> visiblePins = new();
         private readonly List<Source> redirect = new();
         private readonly List<ObiEmitter> flowing = new();
         private GroundMesh groundMesh;
@@ -334,6 +339,7 @@ internal static class AdhesionSolver
 
         private void Index(Pin pin)
         {
+            if (!pin.Visible) return;
             var cell = Cell(pin.World);
             footprints.Add((pin, cells.GetValueOrDefault(cell, -1)));
             cells[cell] = footprints.Count - 1;
@@ -361,7 +367,7 @@ internal static class AdhesionSolver
                 for (; i >= 0; i = footprints[i].next)
                 {
                     var pin = footprints[i].pin;
-                    if (!pin.Alive || !face.SameMesh(pin.Face)) continue;
+                    if (!pin.Alive || !pin.Visible || !face.SameMesh(pin.Face)) continue;
                     var p = pin.World;
                     float dx = at.x-p.x, dy = at.y-p.y, dz = at.z-p.z, r = pin.Visual.Radii.x;
                     if (dx*dx + dy*dy + dz*dz <= r*r) return true;
@@ -445,16 +451,18 @@ internal static class AdhesionSolver
                 if (e.activeParticleCount > 0) flowing.Add(e);
                 if (!source.Redirected) redirect.Add(source);
             }
-            bool settledOnly = BodyPins.Count == 0 && flowing.Count == 0;
-            if (settledOnly && Solver.dirtyRendering == 0 && groundMesh?.SubmitIfUnchanged(Solver, pass, Pins) == true)
+            float width = slime ? TrailPhysics.SurfaceScale : 1f;
+            bool depositsOnly = flowing.Count == 0;
+            visiblePins.Clear();
+            foreach (var pin in Pins) if (pin.Visible) visiblePins.Add(pin);
+            if (depositsOnly && Solver.dirtyRendering == 0 && groundMesh?.SubmitIfUnchanged(Solver, pass, visiblePins, width) == true)
             {
                 RedirectSources();
                 return;
             }
             points.Clear();
-            float width = slime ? TrailPhysics.SurfaceScale : 1f;
             float minimumSupport = 2f * pass.voxelSize;
-            foreach (var pin in Pins)
+            foreach (var pin in visiblePins)
             {
                 var visual = pin.Visual;
                 if (width < 1f && pin.Face.OnCharacter) visual.Narrow(width, minimumSupport);
@@ -479,12 +487,18 @@ internal static class AdhesionSolver
                 }
             }
             RenderPoints();
-            if (settledOnly) (groundMesh ??= new GroundMesh()).Remember(Solver, pass, Pins);
+            if (depositsOnly) (groundMesh ??= new GroundMesh()).Remember(Solver, pass, visiblePins, width);
             else groundMesh = null;
             RedirectSources();
         }
         private unsafe void RenderPoints()
         {
+            if (points.Count == 0)
+            {
+                foreach (var page in pages) page.activeParticleCountBuffer[0] = 0;
+                PrepareRenderer();
+                return;
+            }
             int capacity = pages[0].solverIndices.count;
             while ((long)pages.Count * capacity < points.Count) AddPage();
             var bounds = new Bounds(points[0].position,Vector3.zero);
@@ -571,7 +585,7 @@ internal static class AdhesionSolver
 
         internal void ResetIdle()
         {
-            BodyPins.Clear(); points.Clear(); cells.Clear(); footprints.Clear();
+            BodyPins.Clear(); visiblePins.Clear(); points.Clear(); cells.Clear(); footprints.Clear();
             largestRadius = 0; indexedPose = -1; groundMesh = null;
             foreach (var page in pages) page.activeParticleCountBuffer[0] = 0;
             drawnCount = -1;

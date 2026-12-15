@@ -3,16 +3,14 @@ using Obi;
 using UnityEngine;
 using UnityEngine.Rendering;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class SlimeMaterial
 {
     private static readonly Dictionary<IntPtr, ObiFluidRenderingPass> passes = new();
     private static readonly Dictionary<IntPtr, ShadowCastingMode> shadows = new();
     private static readonly Dictionary<IntPtr, bool> receivers = new();
-    private static Material film;
-    private static Material particle;
-    private static Shader reflectionShader;
+    private static Material lit;
     internal static ConfigEntry<float> Transparency, HighlightStrength, MirrorStrength;
     internal static ConfigEntry<bool> Mirror, OriginalAppearance;
     private static readonly string[] depthPasses = { "DepthOnly", "DepthNormalsOnly", "MotionVectors" };
@@ -68,16 +66,14 @@ internal static class SlimeMaterial
         Apply(pass, Plugin.Active);
     }
 
-    private static Material Highlight()
+    private static Material Lit()
     {
-        if (film == null) film = new Material(FluidShader.Load("slimehighlight")) { hideFlags = HideFlags.HideAndDontSave };
-        return film;
-    }
-
-    private static Material Particle()
-    {
-        if (particle == null) particle = new Material(FluidShader.Load("particlefluid")) { hideFlags = HideFlags.HideAndDontSave };
-        return particle;
+        if (lit == null)
+        {
+            lit = new Material(FluidShader.Find(false)) { hideFlags = HideFlags.HideAndDontSave };
+            FluidShader.Transparent(lit);
+        }
+        return lit;
     }
 
     private static void Apply(ObiFluidRenderingPass pass, bool enabled)
@@ -94,9 +90,8 @@ internal static class SlimeMaterial
         bool original = enabled && ordinaryPool && OriginalAppearance.Value;
         bool particleStyle = enabled && ordinaryPool && !original;
         bool mirror = enabled && (original || Mirror.Value);
-        var target = particleStyle ? Particle() : enabled && !mirror ? Highlight() : source;
-        if (mirror && !particleStyle && reflectionShader == null) reflectionShader = FluidShader.Load("slimereflection");
-        var shader = mirror && !particleStyle ? reflectionShader : target.shader;
+        var target = particleStyle || (enabled && !mirror) ? Lit() : source;
+        var shader = target.shader;
         if (material.shader != shader)
         {
             material.shader = shader;
@@ -110,32 +105,22 @@ internal static class SlimeMaterial
         {
             var tint = source.GetColor("_FluidColor");
             tint.a *= 1f - Transparency.Value / 100f;
-            if (particleStyle) tint = new Color(1f, 1f, 1f, tint.a);
-            material.SetColor("_BaseColor", tint);
-            if (particleStyle)
+            if (target != source)
             {
-                material.SetFloat("_HighlightStrength", HighlightStrength.Value);
-                material.SetFloat("_ParticleReflection", mirror ? MirrorStrength.Value / 100f : 0f);
-                material.SetFloat("_ParticleRefraction", source.GetFloat("_RefractLength"));
-            }
-            else if (mirror)
-            {
-                material.SetColor("_FluidColor", tint);
-                float shine = .36f * HighlightStrength.Value;
-                if (original)
-                {
-                    // The 0.1.35 mirror path at full strength preserves the
-                    // native scene sample, distortion and rim lighting.
-                    material.SetFloat("_RefractLength", source.GetFloat("_RefractLength"));
-                    material.SetFloat("_FluidRimlightPower", source.GetFloat("_FluidRimlightPower"));
-                    material.SetFloat("_FluidReflectionFade", 0f);
-                }
-                material.SetFloat("_FluidHighlightPower", shine);
+                if (particleStyle) tint = new Color(1f, 1f, 1f, tint.a);
+                FluidShader.Transparent(material);
+                FluidShader.Tint(material, tint, HighlightStrength.Value, mirror ? MirrorStrength.Value / 100f : 0f);
             }
             else
             {
-                material.SetFloat("_HighlightStrength", HighlightStrength.Value);
+                material.SetColor("_FluidColor", tint);
+                material.SetFloat("_FluidHighlightPower", .36f * HighlightStrength.Value);
             }
+        }
+        else
+        {
+            material.CopyPropertiesFromMaterial(source);
+            material.renderQueue = source.renderQueue;
         }
     }
 

@@ -2,7 +2,7 @@ using UnityEngine;
 using Object = UnityEngine.Object;
 using N3 = System.Numerics.Vector3;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // Keep a readable snapshot for painting and a separate reduced mesh for Obi.
 // Each reduced vertex follows a vertex on the animated, full-resolution surface.
@@ -184,11 +184,14 @@ internal sealed class SurfaceGeometry : IDisposable
         var point = a + (b - a) * weights.Y + (c - a) * weights.Z;
         return new Vector3(point.X, point.Y, point.Z);
     }
-    internal bool UpdateCollision()
+    internal unsafe bool UpdateCollision()
     {
         if (skin == null) return false;
         Bake();
-        var vertices = Painted.vertices;
+        // Reuse the native vertex-list storage already used for painting. The
+        // Mesh.vertices property allocates a complete array on every poll.
+        Painted.GetVertices(paintVertices);
+        var vertices = (Vector3*)(paintVertices._items.Pointer + 4 * IntPtr.Size);
         bool changed = false;
         float tolerance = CellSize * .08f;
         for (int k = 0; k < coarse.Length; ++k)

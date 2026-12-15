@@ -5,23 +5,24 @@ using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
 using UnityEngine;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
-[BepInPlugin(Id, "AL Fluid Continuity", Version)]
+[BepInPlugin(Id, "AL Fluid Dynamics", Version)]
 [BepInDependency(PregnancyResidual.PluginId, BepInDependency.DependencyFlags.SoftDependency)]
 public sealed class Plugin : BasePlugin
 {
+    // Keep the original plugin ID for saved settings and dependent plugins.
     public const string Id = "local.al.fluidcontinuity";
-    private const string Version = "0.1.40";
+    private const string Version = "0.1.62";
     internal static ManualLogSource Logger = null!;
     internal static ConfigEntry<bool> Enabled = null!, Preserve = null!, Physics = null!, Leak = null!, Arousal = null!, Debug = null!;
     internal static ConfigEntry<float> Evaporation = null!, LeakMin = null!, LeakMax = null!, LeakChance = null!, ClothWet = null!, ClothTransparency = null!, Threshold = null!, ArousalInterval = null!;
     internal static ConfigEntry<int> NativeMaxParticles;
     internal static ConfigEntry<bool> ScaleByPregnancyResidual, ShareLeakageLimit;
     internal static ConfigEntry<bool> IncludeGameFlows, HairFlow;
-    internal static ConfigEntry<float> HairOpacity, BodyTrailWidth, HairTrailWidth;
+    internal static ConfigEntry<float> HairOpacity, BodyTrailWidth, HairPaintRadius, SkinPaintRadius;
+    internal static ConfigEntry<bool> KeepObiCollisions;
     internal static float BodyBrushScale => BodyTrailWidth.Value * .01f;
-    internal static float HairBrushScale => HairTrailWidth.Value * .01f;
     internal static ConfigEntry<int> GameMaxParticles;
     internal static ConfigEntry<float> GameAmount, GameSpeed, GameLifetime, GameOffsetX, GameOffsetY, GameOffsetZ;
     internal static ConfigEntry<float> GroundLifetime, DripLifetime, NativeAmount, NativeSpeed, DripOffsetX, DripOffsetY, DripOffsetZ;
@@ -37,6 +38,10 @@ public sealed class Plugin : BasePlugin
         var harmony = new Harmony(Id);
         StaticStains.Install(Config, harmony);
         SlimeMaterial.Configure(Config);
+        bool save = Config.SaveOnConfigSet;
+        Config.SaveOnConfigSet = false;
+        try { StrandRenderer.Configure(Config); Config.Save(); }
+        finally { Config.SaveOnConfigSet = save; }
         harmony.Patch(AccessTools.Method(typeof(Obi.ObiFluidRenderingPass), "UpdateFluidMaterial"),
             postfix: new HarmonyMethod(typeof(SlimeMaterial), nameof(SlimeMaterial.MaterialRebuilt)));
         CameraPour.Install(harmony);
@@ -46,9 +51,13 @@ public sealed class Plugin : BasePlugin
         MassageScope.Install(harmony);
         NativeHBoundary.Install();
         GameEmission.Install();
+        PreparationReuse.Install(harmony);
         Patches.Install(harmony);
+        ObiCollisionMode.Install(harmony);
+        WorldBodyCollisions.Install(harmony);
+        NativeSkinPaint.Install(harmony);
         AddComponent<Runner>();
-        Log.LogInfo("AL Fluid Continuity " + Version + " loaded.");
+        Log.LogInfo("AL Fluid Dynamics " + Version + " loaded.");
     }
     internal static void Trace(string message) { if (Debug.Value) Logger.LogInfo(message); }
     internal static readonly HashSet<string> Warnings = new();
@@ -59,6 +68,7 @@ public sealed class Runner : MonoBehaviour
 {
     public Runner(IntPtr ptr) : base(ptr) { }
     private readonly UnityEngine.Events.UnityAction drawLiquid = (Action)(() => {
+        try { StrandRuntime.BeforeRender(); } catch (Exception e) { Plugin.Error("Strand simulation", e); }
         try { AdhesionSolver.Draw(); } catch (Exception e) { Plugin.Error("Adhesion display", e); }
     });
     private void Awake() { Runtime.Root = transform; Application.add_onBeforeRender(drawLiquid); }

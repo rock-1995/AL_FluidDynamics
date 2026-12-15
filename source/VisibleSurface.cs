@@ -5,11 +5,11 @@ using UnityEngine.Rendering;
 using Object = UnityEngine.Object;
 using N3 = System.Numerics.Vector3;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // The collision proxy only identifies the object that was hit. A binding keeps
 // the vertices and barycentric coordinates of the actual drawn triangle.
-internal sealed class VisibleSurface
+internal sealed partial class VisibleSurface
 {
     private static readonly Dictionary<IntPtr, SurfaceMesh> meshes = new();
     private readonly record struct Candidate(Renderer Renderer, Bounds Bounds);
@@ -21,7 +21,7 @@ internal sealed class VisibleSurface
     private static readonly List<IntPtr> invalid = new();
     private readonly SurfaceMesh surface;
     private readonly int i, j, k;
-    private readonly Vector3 bary;
+    private Vector3 bary;
     private readonly GroundPose ground;
     private readonly Vector3 groundLocal;
     private static readonly Dictionary<IntPtr, GroundPose> groundPoses = new();
@@ -59,6 +59,10 @@ internal sealed class VisibleSurface
         return false;
     }
     internal bool SameMesh(VisibleSurface other) => surface != null && ReferenceEquals(surface, other?.surface);
+    internal object MeshIdentity => surface;
+    // Slide mutates the barycentric weights. Two drops at the same spot
+    // must not subsequently move one another by sharing a binding.
+    internal VisibleSurface CopyBinding() => new(surface, i, j, k, bary);
     internal VisibleSurface Touching(Vector3 point, float radius, bool stationary)
     {
         if (surface == null || !Drawn(surface.Renderer)) return null;
@@ -66,7 +70,7 @@ internal sealed class VisibleSurface
         if (stationary && Read(out var previous) && (previous - point).sqrMagnitude <= squared) return this;
         return Closest(surface.Renderer, point, ref squared);
     }
-    internal bool Exists => surface != null ? surface.Matches() : ground.Exists;
+    internal bool Exists => surface != null ? surface.Exists : ground.Exists;
     internal static bool Finite(Vector3 point) => float.IsFinite(point.x) && float.IsFinite(point.y) && float.IsFinite(point.z);
     internal static int Revision { get; private set; }
     internal static void NextPose()
@@ -123,10 +127,61 @@ internal sealed class VisibleSurface
     // Settling only changes who owns this resting drop. Reuse its native floor
     // footprint, including on the invisible H floor shared by distant scenery.
     internal static VisibleSurface Ground(ObiColliderBase owner, Vector3 point)
+        => GroundAt(owner.transform, point);
+
+    internal static VisibleSurface GroundAt(Transform tr, Vector3 point)
     {
-        if (!groundPoses.TryGetValue(owner.Pointer, out var pose) || pose.Transform == null)
-            groundPoses[owner.Pointer] = pose = new GroundPose(owner.transform);
+        if (!groundPoses.TryGetValue(tr.Pointer, out var pose) || pose.Transform == null)
+            groundPoses[tr.Pointer] = pose = new GroundPose(tr);
         return new VisibleSurface(pose, point);
+    }
+
+    internal static VisibleSurface Sweep(Renderer renderer, Vector3 from, Vector3 to, float radius,
+        ref float fraction, out Vector3 point, out Vector3 normal)
+    {
+        point = normal = default;
+        var mesh = GetMesh(renderer);
+        if (!mesh.Update()) return null;
+        var delta = to - from;
+        float reach = radius + .5f * fraction * delta.magnitude;
+        if (mesh.Bounds.SqrDistance(from + delta * (.5f * fraction)) > reach * reach) return null;
+        int face = mesh.Lookup().Sweep(new(from.x, from.y, from.z), new(delta.x, delta.y, delta.z),
+            radius, ref fraction, out var w);
+        if (face < 0) return null;
+        var indices = mesh.Triangles;
+        var result = new VisibleSurface(mesh, indices[face], indices[face + 1], indices[face + 2], new(w.X, w.Y, w.Z));
+        result.Read(out point);
+        normal = result.TriangleNormal();
+        var side = from + fraction * delta - point;
+        if (Vector3.Dot(normal, side.sqrMagnitude > 1e-12f ? side : -delta) < 0) normal = -normal;
+        return result;
+    }
+
+    // Only read after Read() has sampled this pose.
+    internal Vector3 TriangleNormal() => surface == null ? default : surface.Normal(i, j, k);
+
+    // The strand owns this binding. Advance in the posed triangle, and only
+    // visit its mesh index when crossing an edge. A curved jaw or lip cannot
+    // be followed with a free world-space tangent offset.
+    internal VisibleSurface Slide(Vector3 current, Vector3 shift)
+    {
+        var target = current + shift;
+        if (surface.Interior(i, j, k, target, out var weights))
+        {
+            bary = weights;
+            return this;
+        }
+        float squared = shift.sqrMagnitude;
+        return Closest(surface.Renderer, target, ref squared) ?? this;
+    }
+
+    internal VisibleSurface Rebind(Renderer replacement)
+    {
+        if (surface == null || replacement == null || !Drawn(replacement)) return null;
+        var next = GetMesh(replacement);
+        if (!next.Update()) return null;
+        if (next == surface) return this;
+        return surface.Compatible(next) ? new VisibleSurface(next, i, j, k, bary) : null;
     }
 
     internal bool Read(out Vector3 center)
@@ -220,7 +275,7 @@ internal sealed class VisibleSurface
         return result;
     }
 
-    private static VisibleSurface Closest(Renderer renderer, Vector3 point, ref float best)
+    internal static VisibleSurface Closest(Renderer renderer, Vector3 point, ref float best)
     {
         var posed = GetMesh(renderer);
         if (!posed.Update()) return null;
@@ -250,7 +305,8 @@ internal sealed class VisibleSurface
         internal readonly bool OnCharacter;
         private readonly SkinnedMeshRenderer skin;
         private readonly MeshFilter filter;
-        private readonly Mesh original;
+        private Mesh original;
+        private MeshLayout layout;
         private Mesh baked;
         private readonly Il2CppSystem.Collections.Generic.List<Vector3> vertices = new();
         private IntPtr localData;
@@ -259,6 +315,8 @@ internal sealed class VisibleSurface
         private TriangleLookup lookup;
         private Matrix4x4 indexedMatrix;
         private int revision = -1, worldRevision = -1;
+        private int presenceRevision = -1;
+        private bool exists;
         private bool disposed;
         private Bounds localBounds;
         internal Bounds Bounds;
@@ -271,13 +329,47 @@ internal sealed class VisibleSurface
             filter = skin == null ? renderer.GetComponent<MeshFilter>() : null;
             original = skin != null ? skin.sharedMesh : filter?.sharedMesh;
         }
-        internal bool Matches() => !disposed && Renderer != null && original != null &&
-            (skin != null ? skin.sharedMesh : filter?.sharedMesh) == original;
+        internal bool Matches()
+        {
+            if (disposed || Renderer == null) return false;
+            var current = skin != null ? skin.sharedMesh : filter?.sharedMesh;
+            if (current == null) return false;
+            if (current == original) return true;
+            // Pregnancy releases/recreates its mesh lease at native character
+            // boundaries. The same renderer and vertex layout still describe
+            // the same attachment, even when the previous clone was destroyed.
+            if (skin == null || layout == null) return false;
+            var readable = current;
+            if (!readable.isReadable)
+            {
+                skin.BakeMesh(baked, true);
+                readable = baked;
+            }
+            if (!layout.Matches(readable)) return false;
+            original = current;
+            localData = IntPtr.Zero;
+            revision = worldRevision = presenceRevision = -1;
+            return true;
+        }
+        // Lifetime and visibility are separate: temporary character hiding
+        // retains the same mesh and attachment, but contributes no draw points.
+        internal bool Exists
+        {
+            get
+            {
+                if (presenceRevision != Revision)
+                {
+                    presenceRevision = Revision;
+                    exists = Matches();
+                }
+                return exists;
+            }
+        }
         internal bool Update()
         {
             if (revision == Revision) return localData != IntPtr.Zero;
+            if (!Exists || !Drawn(Renderer)) { revision = Revision; localData = IntPtr.Zero; return false; }
             revision = Revision;
-            if (!Matches()) { localData = IntPtr.Zero; return false; }
             matrix = Renderer.localToWorldMatrix;
             if (skin == null && localData != IntPtr.Zero) { UpdateBounds(); return true; }
             var readable = original;
@@ -332,12 +424,48 @@ internal sealed class VisibleSurface
             return new Vector3(p.X, p.Y, p.Z);
         }
 
+        internal unsafe Vector3 Normal(int i, int j, int k)
+        {
+            var v = (N3*)localData;
+            var a = ToWorld(v[i]);
+            var n = N3.Cross(ToWorld(v[j]) - a, ToWorld(v[k]) - a);
+            float length = n.Length();
+            return length > 0 ? new Vector3(n.X / length, n.Y / length, n.Z / length) : default;
+        }
+
+        internal bool Compatible(SurfaceMesh next)
+        {
+            if (layout == null || next.baked == null || !layout.Matches(next.baked)) return false;
+            next.layout ??= layout;
+            return true;
+        }
+
+        internal unsafe bool Interior(int i, int j, int k, Vector3 target, out Vector3 weights)
+        {
+            var v = (N3*)localData;
+            var a = ToWorld(v[i]);
+            var u = ToWorld(v[j]) - a;
+            var w = ToWorld(v[k]) - a;
+            var q = new N3(target.x, target.y, target.z) - a;
+            var normal = N3.Cross(u, w);
+            float determinant = normal.LengthSquared();
+            weights = default;
+            if (determinant <= 0) return false;
+            float y = N3.Dot(normal, N3.Cross(q, w)) / determinant;
+            float z = N3.Dot(normal, N3.Cross(u, q)) / determinant;
+            float x = 1 - y - z;
+            if (!(x >= 0 && y >= 0 && z >= 0)) return false;
+            weights = new Vector3(x, y, z);
+            return true;
+        }
+
         internal unsafe TriangleLookup Lookup()
         {
             if (worldRevision == revision || (lookup != null && skin == null && indexedMatrix.Equals(matrix))) return lookup;
             if (Triangles == null)
             {
                 var readable = baked != null ? baked : original;
+                if (skin != null) layout = new MeshLayout(readable);
                 var indices = new List<int>();
                 for (int sub = 0; sub < readable.subMeshCount; sub++)
                     if (readable.GetTopology(sub) == MeshTopology.Triangles) indices.AddRange(readable.GetTriangles(sub).ToArray());
@@ -358,8 +486,38 @@ internal sealed class VisibleSurface
         internal void Dispose()
         {
             disposed = true;
+            exists = false;
             localData = IntPtr.Zero;
             if (baked != null) Object.Destroy(baked);
+        }
+    }
+
+    // Capture once with the first binding, while the old mesh is alive. Compare
+    // only on replacement, never per frame. Indices and UVs identify the vertex
+    // correspondence; vertex positions may change with the pregnancy shape.
+    private sealed class MeshLayout
+    {
+        private readonly int vertices;
+        private readonly Vector2[] uv;
+        private readonly (MeshTopology topology, int[] indices)[] submeshes;
+        internal MeshLayout(Mesh mesh)
+        {
+            vertices = mesh.vertexCount;
+            uv = mesh.uv.ToArray();
+            submeshes = new (MeshTopology, int[])[mesh.subMeshCount];
+            for (int i = 0; i < submeshes.Length; i++)
+                submeshes[i] = (mesh.GetTopology(i), mesh.GetIndices(i).ToArray());
+        }
+        internal bool Matches(Mesh mesh)
+        {
+            if (mesh.vertexCount != vertices || mesh.subMeshCount != submeshes.Length) return false;
+            for (int i = 0; i < submeshes.Length; i++)
+            {
+                var previous = submeshes[i];
+                if (mesh.GetTopology(i) != previous.topology || mesh.GetIndexCount(i) != previous.indices.Length ||
+                    !mesh.GetIndices(i).ToArray().AsSpan().SequenceEqual(previous.indices)) return false;
+            }
+            return mesh.uv.ToArray().AsSpan().SequenceEqual(uv);
         }
     }
 

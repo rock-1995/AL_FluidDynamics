@@ -1,6 +1,6 @@
 using System.Numerics;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // Mesh index buffers generally put neighboring faces together. The bounds enclose
 // the actual posed vertices of each block, so pruning preserves the closest face.
@@ -45,6 +45,93 @@ internal sealed class TriangleLookup
         for (int i = 0; i < blocks.Length; i++)
             if (i != seed) Search(i, point, ref best, ref face, ref bary);
         return face;
+    }
+
+    // The nearest face to a bound point is always its own. Search over
+    // facing sheets instead. A hand and the torso can share one mesh.
+    internal int Opposite(Vector3 point, Vector3 normal, int x, int y, int z,
+        ref float best, out Vector3 bary)
+    {
+        int face = -1;
+        bary = default;
+        for (int block = 0; block < blocks.Length; block++)
+        {
+            var (min, max) = blocks[block];
+            if (Vector3.DistanceSquared(point, Vector3.Clamp(point, min, max)) > best) continue;
+            int first = block * BlockSize, stop = Math.Min(first + BlockSize, indices.Length);
+            for (int i = first; i < stop; i += 3)
+            {
+                int ia = indices[i], ib = indices[i + 1], ic = indices[i + 2];
+                if (ia == x || ia == y || ia == z || ib == x || ib == y || ib == z ||
+                    ic == x || ic == y || ic == z) continue;
+                var a = vertices[ia];
+                var ab = vertices[ib] - a;
+                var ac = vertices[ic] - a;
+                var cross = Vector3.Cross(ab, ac);
+                if (Vector3.Dot(normal, cross) >= 0) continue;
+                var weights = ClosestWeights(point - a, ab, ac);
+                var gap = a + ab * weights.Y + ac * weights.Z - point;
+                float distance = gap.LengthSquared();
+                if (!(distance < best)) continue;
+                // Allow coincident sheets at contact, but not a back wall
+                // through the skin, or the inside of a thin garment.
+                const float epsilon = .000005f;
+                if (Vector3.Dot(normal, gap) < -epsilon ||
+                    Vector3.Dot(cross, gap) > epsilon * cross.Length()) continue;
+                best = distance;
+                bary = weights;
+                face = i;
+            }
+        }
+        return face;
+    }
+
+    // A separating plane at the nearest point of a convex triangle gives a
+    // lower bound on time of impact. Advance to it until contact, including
+    // edge and vertex hits. All distances are in world metres.
+    internal int Sweep(Vector3 origin, Vector3 delta, float radius, ref float fraction, out Vector3 bary)
+    {
+        int hit = -1;
+        bary = default;
+        Vector3 pad = new(radius + .000005f);
+        Vector3 end = origin + delta * fraction;
+        Vector3 lo = Vector3.Min(origin, end) - pad, hi = Vector3.Max(origin, end) + pad;
+        for (int block = 0; block < blocks.Length; block++)
+        {
+            var (min, max) = blocks[block];
+            if (max.X < lo.X || max.Y < lo.Y || max.Z < lo.Z ||
+                min.X > hi.X || min.Y > hi.Y || min.Z > hi.Z) continue;
+            int first = block * BlockSize, stop = Math.Min(first + BlockSize, indices.Length);
+            for (int i = first; i < stop; i += 3)
+            {
+                var a = vertices[indices[i]];
+                var ab = vertices[indices[i + 1]] - a;
+                var ac = vertices[indices[i + 2]] - a;
+                if (Vector3.Cross(ab, ac).LengthSquared() == 0) continue;
+                float t = 0;
+                while (t <= fraction)
+                {
+                    var q = origin - a + delta * t;
+                    var w = ClosestWeights(q, ab, ac);
+                    var d = q - ab * w.Y - ac * w.Z;
+                    float distance = d.Length();
+                    if (distance <= radius + .000005f)
+                    {
+                        bary = w;
+                        fraction = t;
+                        hit = i;
+                        if (t == 0) return hit;
+                        break;
+                    }
+                    float approach = -Vector3.Dot(delta, d);
+                    if (approach <= 0) break;
+                    float next = t + (distance - radius) * distance / approach;
+                    if (next <= t) break;
+                    t = next;
+                }
+            }
+        }
+        return hit;
     }
 
     private void Search(int block, Vector3 p, ref float best, ref int face, ref Vector3 bary)

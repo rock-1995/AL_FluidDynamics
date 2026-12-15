@@ -1,7 +1,7 @@
 using AL.H;
 using Character;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class SceneActors
 {

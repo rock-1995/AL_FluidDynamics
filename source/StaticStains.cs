@@ -4,7 +4,7 @@ using HarmonyLib;
 using UnityEngine;
 using Liquid = Character.HumanShader.Define.Liquid;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class StaticStains
 {

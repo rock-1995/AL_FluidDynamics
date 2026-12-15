@@ -4,7 +4,7 @@ using AL.H;
 using BepInEx.Unity.IL2CPP.Hook;
 using HarmonyLib;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class StaticStainEvents
 {

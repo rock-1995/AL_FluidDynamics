@@ -1,6 +1,6 @@
 using UnityEngine;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class TextureCopy
 {

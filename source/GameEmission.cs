@@ -6,7 +6,7 @@ using BepInEx.Unity.IL2CPP.Hook;
 using Character;
 using UnityEngine;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class GameEmission
 {
@@ -32,23 +32,43 @@ internal static class GameEmission
             if (Plugin.ParticlesActive)
             {
                 var source = new ObiEmitterCtrl(pointer);
-                if (NativeSlime.Contains(source)) WearSurfaces.Watch(source);
-                if (Plugin.IncludeGameFlows.Value && source._scene != null && NativeSlime.Contains(source) && Find(source, out var owner, out var route, out var recipe))
+                bool ordinary = NativeSlime.Contains(source);
+                if (Plugin.IncludeGameFlows.Value && source._scene != null && ordinary && Find(source, out var owner, out var route, out var recipe, out var sender))
                 {
+                    if (StrandRuntime.SelectMode())
+                    {
+                        // This event is consumed even if a mesh or source disappears mid-call.
+                        // Never retry it with a second particle system.
+                        try
+                        {
+                            bool flow = route == 2 || (recipe.ShootInfos != null && recipe.ShootInfos.Any(s => s.Inside));
+                            if ((flow ? Plugin.NativeAmount : Plugin.GameAmount).Value == 0) return;
+                            var receiver = Runtime.Register(owner);
+                            var emitter = Runtime.Register(sender);
+                            if (!flow && StrandConfig.BurstCount.Value > 0)
+                                StrandBursts.Play(receiver, route, source, emitter, recipe);
+                            else
+                                StrandRuntime.PlayGame(receiver, route, source, emitter, flow);
+                        }
+                        catch (Exception ex) { Plugin.Error("Strand emission", ex); }
+                        return;
+                    }
                     if (Plugin.GameAmount.Value == 0) return;
+                    WearSurfaces.Watch(source);
                     PhysicalDrips.PlayGame(Runtime.Register(owner), route, source, recipe,
                         ctrl => original(ctrl.Pointer, height, method));
                     return;
                 }
+                if (ordinary) WearSurfaces.Watch(source);
             }
         }
         catch (Exception ex) { Plugin.Error("Game physical flow", ex); }
         original(pointer, height, method);
     }
 
-    private static bool Find(ObiEmitterCtrl source, out Human owner, out int route, out SiruObiInfo recipe)
+    private static bool Find(ObiEmitterCtrl source, out Human owner, out int route, out SiruObiInfo recipe, out Human sender)
     {
-        owner = null; route = 0; recipe = null;
+        owner = sender = null; route = 0; recipe = null;
         var groups = ObiFluid.Instance?._objFluidCtrls;
         if (groups == null) return false;
         foreach (var pair in groups)
@@ -56,15 +76,22 @@ internal static class GameEmission
             var group = pair.Value;
             var ctrls = group?.Ctrls;
             if (ctrls == null || group.Infos == null) continue;
-            for (int slot = 0; slot < Math.Min(2, ctrls.Length); slot++)
+            for (int slot = 0; slot < Math.Min(StrandConfig.UseStrands.Value ? 3 : 2, ctrls.Length); slot++)
             {
                 if (ctrls[slot]?.Pointer != source.Pointer || !group.Infos.TryGetValue(slot, out recipe) || recipe?.Info == null) continue;
+                sender = pair.Key;
+                // AL plays this receiver slot at its own Vomit cue, after the
+                // choice of swallowing or spitting. Its Inside flag is false.
+                if (slot == 2)
+                {
+                    if (recipe.Info.Param.EmitterPtn.Asset?.Contains("_haku_") != true) continue;
+                    owner = sender; route = slot; return true;
+                }
                 if (recipe.ShootInfos != null && recipe.ShootInfos.Any(s => s.Inside))
                 {
                     owner = pair.Key; route = slot; return true;
                 }
-                // Both native male outside patterns use slot zero; the separate
-                // recipient mouth-return effect is slot two.
+                // Both native male outside patterns use slot zero.
                 if (slot == 0 && recipe.Info.Param.EmitterPtn.Asset?.Contains("_soto_") == true)
                 {
                     owner = Receiver(source, pair.Key);

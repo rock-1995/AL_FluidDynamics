@@ -3,7 +3,7 @@ using Character;
 using Obi;
 using UnityEngine;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 // Keep the game's existing solver/emitter objects alive through H teardown.
 // No new solver, particle material, or artificial particle lifetime is introduced.
@@ -110,10 +110,16 @@ internal static class PhysicsCarry
         }
         return closest;
     }
-    internal static void QueueMove(Human human) { if (human != null && Enabled) PendingMoves.Add(human.Pointer); }
+    internal static void QueueMove(Human human)
+    {
+        if (human == null || !Enabled) return;
+        StrandRuntime.Moved(human);
+        PendingMoves.Add(human.Pointer);
+    }
     internal static void QueueSceneMoves()
     {
         if (!Runtime.Entering || !Enabled) return;
+        StrandRuntime.Moved();
         foreach (var carry in Carries.Values) foreach (var owner in carry.Owners.Keys) PendingMoves.Add(owner);
     }
     internal static void Reparent(Transform transform)

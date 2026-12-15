@@ -4,11 +4,12 @@ using UnityEngine;
 using Random = System.Random;
 using Parts = Character.HumanCloth.Define.TransparencyParts;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal sealed class PersonState
 {
     internal Human Human;
+    internal StrandRuntime.ActorPose StrandPose;
     internal string Key;
     internal bool Persistent, InWater;
     internal readonly byte[] Stains = new byte[5];
@@ -64,6 +65,7 @@ internal static class Runtime
         return p;
     }
     internal static bool Alive(Human human) => human != null && !human.Disposed && human.Component != null;
+    internal static bool Shown(Human human) => Alive(human) && human.VisibleAll && human.Component.gameObject.activeInHierarchy;
     private static void BindActor(Human human, AL.User.ActorData data)
     {
         if (!Alive(human) || data == null) return;
@@ -107,6 +109,8 @@ internal static class Runtime
             var human = humans[i];
             if (!Alive(human)) continue;
             var p = Register(human);
+            CharacterVisibility.Observe(human);
+            WorldBodyCollisions.Observe(human);
             if (p.Human.Pointer == human.Pointer && !human.IsReloading) WaterScope.Observe(p);
             if (!p.InWater)
             {
@@ -124,6 +128,7 @@ internal static class Runtime
     internal static void Tick()
     {
         MassageScope.Poll();
+        WorldBodyCollisions.Tick();
         if (MassageScope.Active) return;
         if (!Plugin.Enabled.Value)
         {
@@ -132,6 +137,7 @@ internal static class Runtime
         }
         if (!_wasEnabled) SlimeMaterial.SetEnabled(true);
         _wasEnabled = true;
+        ObiCollisionMode.Tick();
         // Run before the transition gate and before any retention can restore stale state.
         var save = Manager.Game.Instance?.SaveData;
         if (save?.Cycle != null)
@@ -146,7 +152,7 @@ internal static class Runtime
         bool preparedDisplay = false;
         try { preparedDisplay = AdhesionSolver.PrepareNext(); }
         catch (Exception ex) { Plugin.Error("Prepare attachment display", ex); }
-        if (Transitioning) { ReportPending(); return; }
+        if (Transitioning) { StrandRenderer.Hide(); ReportPending(); return; }
         NativeSlime.Poll();
         try { if (!preparedDisplay && !WearSurfaces.PrepareNext()) VisibleSurface.PrepareNext(); }
         catch (Exception ex) { Plugin.Error("Prepare attachment surface", ex); }
@@ -168,7 +174,7 @@ internal static class Runtime
                 foreach (var key in People.Where(x => ReferenceEquals(x.Value, p)).Select(x => x.Key).ToArray()) People.Remove(key);
                 continue;
             }
-            if (p.InWater || p.Human.IsReloading || !p.Human.Component.gameObject.activeInHierarchy) continue;
+            if (p.InWater || p.Human.IsReloading || !Shown(p.Human)) continue;
             // A missing native clothing component must not abort residual scheduling.
             try { CanvasStore.ApplyEffects(p); }
             catch (Exception ex) { Plugin.Error("Apply native fluid effects", ex); }
@@ -193,6 +199,7 @@ internal static class Runtime
     private static void Schedule(PersonState p, int route) => p.Due[route] = Time.timeAsDouble + Rules.NextDelay(Plugin.LeakMin.Value, Plugin.LeakMax.Value, Rng.NextDouble());
     private static void CheckResidual(PersonState p, int route, double now)
     {
+        if (!Shown(p.Human)) return;
         bool linked = route == 0 && PregnancyResidual.Enabled;
         if (!linked && !p.Residual[route]) return;
         if (p.Due[route] == 0) { Schedule(p, route); return; }
@@ -230,7 +237,7 @@ internal static class Runtime
     }
     private static void ApplyOutletEffects(PersonState p, bool anal, bool arousal, float residualScale = 1f)
     {
-        if (!Plugin.Active) return;
+        if (!Plugin.Active || !Shown(p.Human)) return;
         var human = p.Human;
         if (human.GetRefTransform(anal ? Table.RefObjKey.a_n_ana : Table.RefObjKey.a_n_kokan) == null) return;
         if (!arousal)
@@ -293,6 +300,7 @@ internal static class Runtime
             if (wasReady && Plugin.Keep && Plugin.Physics.Value)
             {
                 if (Plugin.Debug.Value) Plugin.Trace("H end: physical carry begin.");
+                StrandRuntime.Boundary();
                 PhysicsCarry.Boundary();
                 if (Plugin.Debug.Value) Plugin.Trace($"H end: physical carry complete ({timer.ElapsedMilliseconds} ms total).");
             }
@@ -388,9 +396,12 @@ internal static class Runtime
                     }
                     catch (Exception ex) { Plugin.Error("Clear person", ex); }
             }
+            CharacterVisibility.Clear();
+            WorldBodyCollisions.Clear();
             CanvasStore.Clear(cleanLive);
             AdhesionSolver.Clear();
             WearSurfaces.Clear();
+            PreparationReuse.Clear();
             PhysicalDrips.Clear();
             if (cleanLive) PhysicsCarry.ClearLive();
             PhysicsCarry.Clear();

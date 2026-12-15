@@ -2,7 +2,7 @@ using Character;
 using FluidFlow;
 using UnityEngine;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal static class CanvasStore
 {
@@ -21,7 +21,7 @@ internal static class CanvasStore
             if (Texture == null || !Texture.IsCreated() || !Texture.descriptor.Equals(source.descriptor))
             {
                 Dispose();
-                Texture = new RenderTexture(source.descriptor) { name = "FluidContinuity snapshot", hideFlags = HideFlags.DontUnloadUnusedAsset };
+                Texture = new RenderTexture(source.descriptor) { name = "FluidDynamics snapshot", hideFlags = HideFlags.DontUnloadUnusedAsset };
                 if (!Texture.Create()) throw new InvalidOperationException("Could not allocate fluid texture backup.");
             }
             TextureCopy.Copy(source, Texture);
@@ -268,6 +268,110 @@ internal static class CanvasStore
             old.Update(cloth ? human.FluidFlow.Clothes : human.FluidFlow.Skin);
     }
     internal static float RetainedVolume(FFSimulator simulator) => Mathf.Max(simulator.FluidRetainedFlat, simulator.FluidRetainedSteep);
+    internal static void CollectStrandSurfaces()
+    {
+        foreach (var state in ByCanvas.Values)
+        {
+            var canvas = state.Canvas;
+            if (canvas == null || !canvas.Initialized || !StrandCollision.Available(state.Person)) continue;
+            var surfaces = canvas.Surfaces;
+            if (surfaces == null) continue;
+            bool cloth = state.Group == HumanFluidFlow.GroupList.Group.Cloth;
+            for (int i = 0, count = surfaces.Count; i < count; i++)
+                StrandCollision.Add(surfaces[i].Renderer, state.Person, cloth,
+                    slot: cloth ? default : new StrandSlot(state.Key, i, state.Group == HumanFluidFlow.GroupList.Group.Body));
+        }
+    }
+
+    // A replacement may only inherit the original skin canvas and surface
+    // slot. Face, body, clothing and other actors are never interchangeable.
+    internal readonly record struct StrandSlot(string Key, int Index, bool Body)
+    {
+        internal Renderer Resolve()
+        {
+            if (Key == null || !ByKey.TryGetValue(Key, out var state) ||
+                state.Canvas == null || !state.Canvas.Initialized) return null;
+            var list = state.Canvas.Surfaces;
+            return list != null && Index < list.Count ? list[Index].Renderer : null;
+        }
+    }
+
+    private static CanvasState SurfaceState(Renderer renderer)
+    {
+        foreach (var state in ByCanvas.Values)
+        {
+            var canvas = state.Canvas;
+            if (canvas == null || !canvas.Initialized) continue;
+            var surfaces = canvas.Surfaces;
+            for (int i = 0; i < surfaces.Count; i++)
+                if (surfaces[i].Renderer == renderer) return state;
+        }
+        return null;
+    }
+    internal static void WetContactAt(Obi.ObiColliderBase owner, Renderer renderer, Vector3 contact,
+        Vector3 from, Vector3 center, float radius, bool landed, bool slime)
+    {
+        var state = SurfaceState(renderer);
+        if (state?.Group == HumanFluidFlow.GroupList.Group.Cloth)
+        {
+            WetContact(renderer, from, center, radius, landed, slime);
+            return;
+        }
+        var person = state?.Person ?? ContactPerson(owner);
+        if (person != null) PaintSkin(person, contact, .16f, landed);
+    }
+    internal static PersonState ContactPerson(Obi.ObiColliderBase owner)
+    {
+        if (owner == null || WearSurfaces.OwnsHairCollider(owner)) return null;
+        var transform = owner.transform;
+        var humans = Human._list;
+        for (int i = 0; humans != null && i < humans.Count; i++)
+        {
+            var human = humans[i];
+            if (Runtime.Alive(human) && transform.IsChildOf(human.Transform)) return Runtime.Register(human);
+        }
+        return null;
+    }
+    internal static bool Clothing(Renderer renderer) => SurfaceState(renderer)?.Group == HumanFluidFlow.GroupList.Group.Cloth;
+    internal static void PaintSkin(PersonState person, Vector3 center, float amount, bool landed)
+    {
+        float radius = Plugin.SkinPaintRadius.Value;
+        if (radius <= 0 || !Runtime.Shown(person.Human)) return;
+        var human = person.Human;
+        var settings = human.FileStatus.FFSkin;
+        if (settings.Scale == 0 && settings.NormalScale == 0 && settings.HighlightSize == 0)
+            AL.PropertyData.Instance._ffMaterial.H[0].Update(human.FluidFlow.Skin);
+        var sims = human.FluidFlow?.List?.GetSimulator();
+        foreach (var entry in Effects.Values)
+        {
+            if (entry.Person != person) continue;
+            var fx = entry.Effect;
+            var canvas = fx != null ? fx.GravityMap?.Canvas : null;
+            if (canvas == null || !canvas.Initialized || !ByCanvas.TryGetValue(canvas.Pointer, out var state) ||
+                (state.Group != HumanFluidFlow.GroupList.Group.Face && state.Group != HumanFluidFlow.GroupList.Group.Body)) continue;
+            bool near = false;
+            var surfaces = canvas.Surfaces;
+            for (int i = 0; i < surfaces.Count; i++)
+            {
+                var renderer = surfaces[i].Renderer;
+                if (renderer != null && renderer.enabled && !renderer.forceRenderingOff && renderer.gameObject.activeInHierarchy &&
+                    renderer.bounds.SqrDistance(center) <= radius * radius) { near = true; break; }
+            }
+            if (!near) continue;
+            var channel = fx.targetTextureChannel ?? (TextureChannel)fx.TextureChannelReference;
+            if (channel == null || channel.Identifier != "Fluid") continue;
+            float retained = 0;
+            for (int j = 0; sims != null && j < sims.Count; j++)
+            {
+                var sim = sims[j];
+                if (sim == null || sim.GravityMap != fx.GravityMap) continue;
+                if (landed) retained = Math.Max(retained, RetainedVolume(sim));
+                sim.ResetTimeout();
+            }
+            BrushExtension.DrawSphere(canvas, channel, FFBrush.Fluid(Color.white, amount + retained, 1), center, radius, ComponentMask.All);
+            fx.ResetTimeout();
+        }
+    }
     internal static void WetContact(Renderer renderer, Vector3 from, Vector3 center, float radius, bool landed, bool slime)
     {
         if (slime) radius *= Plugin.BodyBrushScale;

@@ -5,7 +5,7 @@ using Obi;
 using UnityEngine;
 using N3 = System.Numerics.Vector3;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 internal sealed class TrailPhysics
 {
     private const float DefaultRangeRatio = 1.2f;
@@ -405,7 +405,7 @@ internal sealed class TrailPhysics
             {
                 var pin = deposits[n];
                 var previous = previousPinWorld.GetValueOrDefault(pin,pin.World);
-                if (!pin.Read(now)) continue;
+                if (!pin.Read(now) || !pin.Visible) continue;
                 currentPinWorld[pin] = pin.World;
                 var start = worldToLocal.MultiplyPoint3x4(previous);
                 var end = worldToLocal.MultiplyPoint3x4(pin.World);
@@ -693,9 +693,9 @@ internal sealed class TrailPhysics
         }
         bool slime = AdhesionSolver.IsSlimeSource(emitter);
         if (hair)
-            WearSurfaces.WetAdhesion(solver, owner, from, center, radius, native, slot.PendingTransfer, slime);
+            WearSurfaces.WetAdhesion(solver, owner, contact, native, slot.PendingTransfer);
         else
-            CanvasStore.WetContact(face.Renderer, from, center, radius, slot.PendingTransfer, slime);
+            CanvasStore.WetContactAt(owner, face.Renderer, contact, from, center, radius, slot.PendingTransfer, slime);
         wetFootprints.Add(new(owner.Pointer, contact, radius, face, emitter, id));
     }
 

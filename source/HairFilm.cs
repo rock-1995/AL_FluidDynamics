@@ -2,15 +2,16 @@ using UnityEngine;
 using UnityEngine.Rendering;
 using Object = UnityEngine.Object;
 
-namespace AL_FluidContinuity;
+namespace AL_FluidDynamics;
 
 internal sealed class HairFilm : IDisposable
 {
     private static Shader shader;
-    private readonly Material prepare, depth, color, skip;
+    private readonly Material prepare, color, skip;
     private readonly SkinnedMeshRenderer skin;
-    private readonly List<Renderer> draws = new();
+    private Renderer draw;
     private RenderTexture liquid;
+    private readonly RenderTexture coverage;
     internal readonly RenderTexture Display;
     private readonly int shapes;
     private int lastFrame = -1;
@@ -21,69 +22,72 @@ internal sealed class HairFilm : IDisposable
         this.liquid = liquid;
         try
         {
-            var film = LoadShader();
-            prepare = new Material(film) { name = "Prepare hair liquid", hideFlags = HideFlags.DontUnloadUnusedAsset };
-            prepare.SetTexture("_BaseMap", liquid);
-            // Thin edges still need a smooth height gradient at low user opacity.
-            Display = new RenderTexture(liquid.width, liquid.height, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear)
+            if (shader == null) shader = Shader.Find("Universal Render Pipeline/Unlit");
+            if (shader == null || !shader.isSupported)
+                throw new InvalidOperationException("The player's URP Unlit shader is unavailable for hair liquid.");
+
+            // FluidFlow stores thickness in alpha and overlapping marks can
+            // exceed one. Clamp via a normalized target before scaling opacity.
+            coverage = Target("Hair liquid coverage");
+            if (paintSlots.Any(p => !p))
             {
-                name = "Hair liquid visibility", hideFlags = HideFlags.DontUnloadUnusedAsset, useMipMap = true, autoGenerateMips = true,
-                filterMode = FilterMode.Trilinear, wrapMode = liquid.wrapMode
-            };
-            Display.Create();
+                // Native slots read _FluidTex directly and have no film tint.
+                Display = Target("Hair liquid visibility");
+                prepare = Pass("Hair liquid opacity", coverage, false);
+            }
+            else Display = coverage;
             if (!paintSlots.Any(p => p)) return;
 
-            depth = Pass(film, 3001, false);
-            color = Pass(film, 3002, true);
+            color = Pass("Hair liquid color", coverage, true);
             skin = source.TryCast<SkinnedMeshRenderer>();
             var mesh = skin != null ? skin.sharedMesh : source.GetComponent<MeshFilter>().sharedMesh;
             shapes = skin != null ? mesh.blendShapeCount : 0;
-            if (paintSlots.Length == 1)
+            if (paintSlots.Any(p => !p))
             {
-                // Unity draws the last submesh for every extra material. Stock
-                // hair has one submesh, so both draws share one skinned pose.
-                AddRenderer(holder, source, mesh, new[] { depth, color });
+                skip = Pass("Skip native liquid slot", SurfaceCanvas.Blank(), true);
+                skip.SetColor("_BaseColor", Color.clear);
+                skip.SetShaderPassEnabled("UniversalForward", false);
+                skip.SetShaderPassEnabled("SRPDefaultUnlit", false);
             }
-            else
-            {
-                if (paintSlots.Any(p => !p))
-                {
-                    skip = new Material(film) { name = "Skip native liquid slot", hideFlags = HideFlags.DontUnloadUnusedAsset };
-                    skip.SetTexture("_BaseMap", SurfaceCanvas.Blank());
-                    skip.SetShaderPassEnabled("UniversalForward", false);
-                }
-                AddRenderer(holder, source, mesh, paintSlots.Select(p => p ? depth : skip).ToArray());
-                AddRenderer(holder, source, mesh, paintSlots.Select(p => p ? color : skip).ToArray());
-            }
+            AddRenderer(holder, source, mesh, paintSlots.Select(p => p ? color : skip).ToArray());
         }
         catch { Dispose(); throw; }
     }
 
-    private static Shader LoadShader()
+    private RenderTexture Target(string name)
     {
-        if (shader != null) return shader;
-        return shader = FluidShader.Load("hairfilm");
+        var target = new RenderTexture(liquid.width, liquid.height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear)
+        {
+            name = name, hideFlags = HideFlags.DontUnloadUnusedAsset, useMipMap = true,
+            autoGenerateMips = true, filterMode = FilterMode.Trilinear, wrapMode = liquid.wrapMode
+        };
+        target.Create();
+        return target;
     }
 
-    private Material Pass(Shader film, int queue, bool visible)
+    private static Material Pass(string name, Texture map, bool blend)
     {
-        var material = new Material(film) { name = visible ? "Hair liquid color" : "Hair liquid depth", renderQueue = queue,
-            hideFlags = HideFlags.DontUnloadUnusedAsset };
-        material.SetTexture("_BaseMap", Display);
-        material.SetInt("_ColorMask", visible ? 15 : 0);
-        // Prime the nearest wet face before blending. The second draw advances
-        // the depth one more unit and uses strict Less, so a coincident second
-        // strand cannot blend again at the same depth.
-        material.SetInt("_DepthTest", (int)(visible ? CompareFunction.Less : CompareFunction.LessEqual));
-        material.SetFloat("_DepthBias", visible ? -2 : -1);
+        var material = new Material(shader) { name = name, renderQueue = 3002, hideFlags = HideFlags.DontUnloadUnusedAsset };
+        material.SetTexture("_BaseMap", map);
+        material.SetOverrideTag("RenderType", "Transparent");
+        material.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+        material.SetFloat("_Surface", 1f);
+        material.SetFloat("_ZWrite", 0f);
+        material.SetFloat("_Cull", (float)(blend ? CullMode.Back : CullMode.Off));
+        material.SetFloat("_SrcBlend", (float)(blend ? BlendMode.SrcAlpha : BlendMode.One));
+        material.SetFloat("_DstBlend", (float)(blend ? BlendMode.OneMinusSrcAlpha : BlendMode.Zero));
+        material.SetFloat("_SrcBlendAlpha", (float)BlendMode.One);
+        material.SetFloat("_DstBlendAlpha", (float)(blend ? BlendMode.OneMinusSrcAlpha : BlendMode.Zero));
+        material.SetShaderPassEnabled("DepthOnly", false);
+        material.SetShaderPassEnabled("DepthNormalsOnly", false);
+        material.SetShaderPassEnabled("ShadowCaster", false);
         return material;
     }
 
     private void AddRenderer(GameObject holder, Renderer source, Mesh mesh, Material[] materials)
     {
-        var go = new GameObject("FluidContinuity hair film") { layer = source.gameObject.layer };
+        var go = new GameObject("FluidDynamics hair film") { layer = source.gameObject.layer };
         go.transform.SetParent(holder.transform, false);
-        Renderer draw;
         if (skin != null)
         {
             var r = go.AddComponent<SkinnedMeshRenderer>();
@@ -106,14 +110,11 @@ internal sealed class HairFilm : IDisposable
         draw.sortingLayerID = source.sortingLayerID;
         draw.lightProbeUsage = LightProbeUsage.Off;
         draw.reflectionProbeUsage = ReflectionProbeUsage.Off;
-        draws.Add(draw);
     }
 
     internal void SetQueues(int depthQueue, int colorQueue)
     {
-        if (depth == null) return;
-        depth.renderQueue = depthQueue;
-        color.renderQueue = colorQueue;
+        if (color != null) color.renderQueue = colorQueue;
     }
 
     internal void Refresh()
@@ -121,43 +122,44 @@ internal sealed class HairFilm : IDisposable
         float opacity = Plugin.HairOpacity.Value;
         if (lastOpacity != opacity)
         {
-            prepare.SetColor("_BaseColor", new Color(1, 1, 1, opacity));
-            if (depth != null)
-            {
-                var tint = new Color(.92f, .94f, .97f, opacity);
-                depth.SetColor("_BaseColor", tint);
-                color.SetColor("_BaseColor", tint);
-            }
-            foreach (var draw in draws) draw.enabled = opacity > 0;
+            if (prepare != null) prepare.SetColor("_BaseColor", new Color(1, 1, 1, opacity));
+            if (color != null) color.SetColor("_BaseColor", new Color(.92f, .94f, .97f, opacity));
+            if (draw != null) draw.enabled = opacity > 0;
         }
         else if (opacity == 0 || lastFrame == Time.frameCount) return;
         lastOpacity = opacity;
         lastFrame = Time.frameCount;
-        var previous = RenderTexture.active;
-        try { Graphics.Blit(liquid, Display, prepare, 1); }
-        finally { RenderTexture.active = previous; }
-        if (shapes == 0 || opacity == 0) return;
-        foreach (var draw in draws)
+        if (opacity == 0)
         {
-            var target = draw.Cast<SkinnedMeshRenderer>();
-            for (int i = 0; i < shapes; i++)
-                target.SetBlendShapeWeight(i, skin.GetBlendShapeWeight(i));
+            var active = RenderTexture.active;
+            try { Graphics.Blit(SurfaceCanvas.Blank(), Display); }
+            finally { RenderTexture.active = active; }
+            return;
         }
+        TextureCopy.Copy(liquid, coverage);
+        if (prepare != null)
+        {
+            var previous = RenderTexture.active;
+            try { Graphics.Blit(coverage, Display, prepare, 0); }
+            finally { RenderTexture.active = previous; }
+        }
+        if (shapes == 0) return;
+        var target = draw.Cast<SkinnedMeshRenderer>();
+        for (int i = 0; i < shapes; i++)
+            target.SetBlendShapeWeight(i, skin.GetBlendShapeWeight(i));
     }
     internal void Bind(RenderTexture source)
     {
         liquid = source;
-        prepare.SetTexture("_BaseMap", source);
         lastFrame = -1;
     }
 
     public void Dispose()
     {
-        foreach (var draw in draws) if (draw != null) { draw.enabled = false; Object.Destroy(draw.gameObject); }
-        draws.Clear();
-        if (Display != null) { TextureCopy.Unbind(Display); Display.Release(); Object.Destroy(Display); }
+        if (draw != null) { draw.enabled = false; Object.Destroy(draw.gameObject); }
+        if (Display != null && Display != coverage) { TextureCopy.Unbind(Display); Display.Release(); Object.Destroy(Display); }
+        if (coverage != null) { TextureCopy.Unbind(coverage); coverage.Release(); Object.Destroy(coverage); }
         if (prepare != null) Object.Destroy(prepare);
-        if (depth != null) Object.Destroy(depth);
         if (color != null) Object.Destroy(color);
         if (skip != null) Object.Destroy(skip);
     }
