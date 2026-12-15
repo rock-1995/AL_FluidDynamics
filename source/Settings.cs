@@ -63,7 +63,7 @@ internal static class Settings
                 "Vary the speed of external shots and Obi particles after applying the multiplier. At 20, speeds range from 80% to 120%. Camera pours in strand mode skip random variation.");
             MoveFrom(Variation, EmissionVariation.Angle);
             MoveFrom(Variation, EmissionVariation.Speed);
-            Plugin.GameLifetime = Float(9, Game, "LifetimeSeconds", 0, 0, 600, "Shot attachment lifetime (s)",
+            Plugin.GameLifetime = Float(9, Game, "LifetimeSeconds", 300, 0, 600, "Shot attachment lifetime (s)",
                 "Age limit for shots and camera pours attached to a character. Airborne and floor droplets have separate lifetimes. Obi sets the lifetime at launch. Set to 0 for no time limit.");
             Plugin.GameMaxParticles = Bind(9, Game, "MaxParticlesPerOutlet", 800, "Shot particle limit per outlet",
                 "Count airborne, attached and settled particles. External shots and camera pours have separate limits. Older particles are removed first.", new AcceptableValueRange<int>(1, 20000));
@@ -88,7 +88,7 @@ internal static class Settings
                 "Scale each strand's flow rate for timed leaks, spitting and withdrawal. Set to 0 to stop new strands for these events. In Obi mode, this scales the particle count for timed leaks.");
             Plugin.NativeSpeed = Float(4, Residual, "NativeFlowSpeedMultiplier", 1, .01f, 5, "Leak speed multiplier",
                 "Scale the base leak speed before applying random variation. In Obi mode, this scales the game's launch speed for timed leaks.");
-            Plugin.DripLifetime = Float(4, Residual, "PhysicalLifetimeSeconds", 0, 0, 600, "Leak attachment lifetime (s)",
+            Plugin.DripLifetime = Float(4, Residual, "PhysicalLifetimeSeconds", 300, 0, 600, "Leak attachment lifetime (s)",
                 "Age limit for leak strands attached to a character. Airborne and floor droplets have separate lifetimes. Obi sets the lifetime at launch. Set to 0 for no time limit.");
             Plugin.NativeMaxParticles = Bind(4, Residual, "NativeFlowMaxParticlesPerOutlet", 400, "Leak particle limit per outlet",
                 "Count airborne, attached and settled particles. Original particles take priority over new contact and hanging strands.", new AcceptableValueRange<int>(1, 20000));

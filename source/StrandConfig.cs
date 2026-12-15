@@ -141,7 +141,7 @@ internal static class StrandConfig
             "Each strand in normal mode uses a random delay between the two limits.");
         delayMax = Float("BreakDelayMax", 2, 0, 60, "Maximum normal break delay (s)",
             "Longer delays let stretched segments stay connected longer.");
-        AirLifetime = Float("AirLifetime", 0, 0, 600, "Airborne lifetime (s)",
+        AirLifetime = Float("AirLifetime", 300, 0, 600, "Airborne lifetime (s)",
             "Applies to unsupported strands. Attached strands use the attachment lifetime and ground fluid uses group 06. Set to 0 for no timed expiry. Particle limits and cleanup still apply.");
         FadeDuration = Float("FadeDuration", 0, 0, 60, "Fade duration (s)",
             "Time spent fading before timed expiry. Set to 0 to disable fading.");
