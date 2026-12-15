@@ -13,12 +13,6 @@ Fluid can stick to moving characters, run down a surface, stretch between two co
 
 The plugin keeps the original BepInEx ID and reads `BepInEx/config/local.al.fluidcontinuity.cfg`. Existing settings take precedence. New installations and individual resets use the updated defaults.
 
-### Particle lifetimes
-
-Shots, camera pours and residual flows now default to **300 seconds (5 minutes)** for both attached and airborne fluid. Floor droplets keep their separate timer in group 06.
-
-Upgrading preserves your settings. To use the five-minute limits with an existing configuration, reset the attachment and airborne lifetimes in both **03 Game emission** and **04 Residual leakage**. A value of 0 keeps that timer unlimited.
-
 ### Optional integrations
 
 - The F1 window uses the IL2CPP build of [BepInEx Configuration Manager](https://github.com/BepInEx/BepInEx.ConfigurationManager/releases) and the AL IMGUI patcher from [AL BepisPlugins](https://github.com/IllusionMods/BepisPlugins/releases/tag/r21.1.4.1). Place `AL_IMGUIModule.Il2Cpp.CoreCLR.Patcher.dll` in `BepInEx/patchers/`.
