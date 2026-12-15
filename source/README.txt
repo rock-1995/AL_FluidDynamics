@@ -37,11 +37,8 @@ Settings by group
     including mouth return and withdrawal. Automatic leak checks are separate.
     Optional AL Pregnancy integration scales the amount of residual fluid.
 
-    The attachment and airborne lifetimes in groups 03 and 04 default to
-    300 seconds (5 minutes). A saved value of 0 keeps that timer unlimited.
-    Reset those four entries to use the new defaults after upgrading. Group
-    06 controls floor droplets separately. Particle limits can remove older
-    droplets sooner.
+    In groups 03 and 04, attachment and airborne lifetimes default to 300
+    seconds. Set either timer to 0 to disable it.
 
     Groups 03 and 04 now contain the variation controls formerly in group 05.
     Existing group numbers are preserved for upgrades.
