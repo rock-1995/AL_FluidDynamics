@@ -1,4 +1,4 @@
-AL Fluid Dynamics 0.1.62
+AL Fluid Dynamics 0.1.64
 AmanatsuLocation • BepInEx 6 IL2CPP
 
 Installation
@@ -15,7 +15,7 @@ IMGUI patcher installed, or edit the following file while the game is closed.
     BepInEx/config/local.al.fluidcontinuity.cfg
 
 The plugin keeps its original ID so existing settings and integrations work
-after the rename. Resetting an entry restores the 0.1.62 default for that entry.
+after the rename. Resetting an entry restores the 0.1.64 default for that entry.
 
 Settings by group
 
@@ -42,6 +42,8 @@ Settings by group
 
 06  3D fluid
     Choose the base appearance, transparency, floor lifetime and Obi settings.
+    Keep Obi collisions active is off by default. The game controls its own
+    collider activation. Strand mode uses visible meshes for its impacts.
     Use group 12 to adjust the shape and lighting of individual strands.
 
 07  Surface trails
@@ -62,6 +64,10 @@ Settings by group
 11  Strand contact
     Choose which surfaces receive marks and how liquid pools, stretches
     between surfaces or comes loose during movement. See the examples below.
+    Equipped accessories can catch and hold strands. An accessory hit does
+    not paint the skin underneath or trigger a body hit. After an H scene,
+    attachments resume on matching hair, garments and accessories when
+    the same mesh layout is available again.
 
 12  Strand appearance
     Adjust visual width, end shape, stretch thinning, wobble, highlights,
@@ -95,8 +101,15 @@ Pooling and movement
 PoolVolume sets the volume needed to start a pool. At the default 0.3 mL,
 touching droplets on the same side of one surface can start flowing together.
 One bead stays behind. The outer layers move faster than the inner layers.
-Once clear of the bead, the remaining drops can leave another while they are
-still touching, even below the starting volume. Set PoolVolume to 0 to disable.
+The moving drops can leave more beads even below the starting volume as long
+as they still touch each other. Set PoolVolume to 0 to disable pooling.
+
+Trail bead spacing multiplier (PoolBeadSpacing) controls when the moving
+group leaves the next 3D droplet. The default of 0.5 makes the beads overlap.
+For two droplets with 3 mm radii, the threshold is 3 mm. Set it to 1 for
+the previous spacing of 6 mm in this example. At 0, any separation
+counts. Smaller values use up the same supply of droplets over a shorter
+distance. The setting does not add particles or change painted marks.
 
 SlideSpeed controls downhill motion. A flowing pool can travel past a positive
 SlideLimit. A zero SlideLimit locks sliding. ShedAcceleration controls when

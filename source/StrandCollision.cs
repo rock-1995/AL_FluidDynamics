@@ -12,6 +12,7 @@ internal static partial class StrandCollision
 
     private static readonly List<Surface> surfaces = new();
     private static readonly HashSet<IntPtr> seen = new();
+    private static readonly Dictionary<PersonState, bool> availability = new();
     private static readonly Dictionary<(PersonState, int), Vector3> leakRoots = new();
     private static readonly Dictionary<PersonState, (Vector3 inside, Vector3 axis, Vector3? palms)> mouths = new();
     private static readonly Dictionary<PersonState, OralSurfaces> oralMeshes = new();
@@ -24,6 +25,7 @@ internal static partial class StrandCollision
         collected = false;
         surfaces.Clear();
         seen.Clear();
+        availability.Clear();
         leakRoots.Clear();
         mouths.Clear();
         oralMeshes.Clear();
@@ -34,11 +36,21 @@ internal static partial class StrandCollision
     {
         Begin();
         bodyCache.Clear();
+        ClearAccessories();
         worldHits = null;
     }
 
     internal static bool Available(PersonState person) =>
         !person.InWater && Runtime.Shown(person.Human) && !person.Human.IsReloading;
+
+    // Skin, clothes, hair and accessories are collected in one synchronous
+    // pass. Read the native character state only once for all of them.
+    internal static bool Collectible(PersonState person)
+    {
+        if (!availability.TryGetValue(person, out bool shown))
+            availability[person] = shown = Available(person);
+        return shown;
+    }
 
     internal static void Add(Renderer renderer, PersonState person, bool cloth,
         WearSurfaces.Target hair = null, CanvasStore.StrandSlot slot = default)
@@ -54,6 +66,7 @@ internal static partial class StrandCollision
     {
         if (collected) return;
         CanvasStore.CollectStrandSurfaces();
+        CollectAccessorySurfaces();
         if (StrandConfig.HitHair.Value) WearSurfaces.CollectStrandSurfaces();
         collected = true;
     }
@@ -245,7 +258,8 @@ internal static partial class StrandCollision
         owner = selected.Person;
         slot = selected.Slot;
         // Paint just the winning impact. An earlier candidate may be obscured by clothes or scenery.
-        if (StrandConfig.PaintOnContact.Value)
+        // Standalone accessories have no native skin or garment paint channel.
+        if (!slot.Accessory && StrandConfig.PaintOnContact.Value)
         {
             try
             {

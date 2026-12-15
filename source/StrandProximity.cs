@@ -64,6 +64,7 @@ internal static partial class StrandCollision
     {
         internal readonly PersonState Person;
         internal readonly List<Surface> Targets = new();
+        internal readonly List<Surface> Accessories = new();
         internal readonly List<Part> Parts = new();
         internal int Count;
         private int revision = -1;
@@ -149,19 +150,25 @@ internal static partial class StrandCollision
                 {
                     nearBodies.Add(body);
                     body.Targets.Clear();
+                    body.Accessories.Clear();
                     body.Sample();
                 }
                 body.Targets.Add(s);
+                if (s.Slot.Accessory) body.Accessories.Add(s);
             }
 
         var p = new N3(position.x, position.y, position.z);
         var n = new N3(normal.x, normal.y, normal.z);
         float best = reach * reach;
         VisibleSurface result = null;
+        bool onAccessory = IsAccessory(source.Renderer);
         foreach (var body in nearBodies)
         {
-            if (!body.Nearby(p, n, reach, body.Person == from)) continue;
-            foreach (var s in body.Targets)
+            // An ornament can extend beyond every body proxy. Check its
+            // own bounds even when the body cannot supply a second surface.
+            var targets = onAccessory || body.Nearby(p, n, reach, body.Person == from)
+                ? body.Targets : body.Accessories;
+            foreach (var s in targets)
             {
                 if (position.x < s.Min.x - reach || position.x > s.Max.x + reach ||
                     position.y < s.Min.y - reach || position.y > s.Max.y + reach ||

@@ -104,6 +104,8 @@ internal static class Runtime
         var humans = Human._list;
         if (humans == null) return;
         WearSurfaces.BeginDiscovery();
+        bool accessories = StrandRuntime.Enabled;
+        if (accessories) StrandCollision.BeginAccessoryDiscovery();
         for (int i = 0; i < humans.Count; i++)
         {
             var human = humans[i];
@@ -119,10 +121,16 @@ internal static class Runtime
             }
             try { WearSurfaces.Discover(p); }
             catch (Exception ex) { Plugin.Error("Discover hair", ex); }
+            if (accessories && p.Human.Pointer == human.Pointer)
+            {
+                try { StrandCollision.DiscoverAccessories(p); }
+                catch (Exception ex) { Plugin.Error("Discover accessories", ex); }
+            }
             try { if (!human.IsReloading) VisibleSurface.Prepare(human); }
             catch (Exception ex) { Plugin.Error("Queue attachment preparation", ex); }
         }
         WearSurfaces.EndDiscovery();
+        if (accessories) StrandCollision.EndAccessoryDiscovery();
         VisibleSurface.ReleaseInvalid();
     }
     internal static void Tick()

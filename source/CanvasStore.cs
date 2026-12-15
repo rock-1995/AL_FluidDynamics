@@ -1,5 +1,6 @@
 using Character;
 using FluidFlow;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using UnityEngine;
 
 namespace AL_FluidDynamics;
@@ -39,6 +40,57 @@ internal static class CanvasStore
         internal AL.PropertyData.FFMaterialParameter? ExitMaterial;
         internal readonly Dictionary<string, SavedTexture> Saved = new();
         internal readonly Dictionary<string, IntPtr> LiveTextures = new();
+        internal int Discovery;
+        private GarmentBinding[] garments;
+
+        // A garment can be rebuilt with a new renderer, or a different item
+        // can reuse its canvas and mesh names. Identify the owner once per
+        // renderer, outside the per-droplet lookup on subsequent frames.
+        internal GarmentBinding GarmentAt(Renderer renderer, int index, int count)
+        {
+            if (garments == null || garments.Length != count) garments = new GarmentBinding[count];
+            ref var binding = ref garments[index];
+            if (binding == null || binding.Renderer != renderer.Pointer)
+                binding = new GarmentBinding { Renderer = renderer.Pointer };
+            // The native canvas may appear before the clothing list. Existing
+            // contacts share this record and receive the ID when it arrives.
+            if (!binding.Item.HasValue && binding.Checked != Discovery)
+            {
+                binding.Checked = Discovery;
+                binding.Item = GarmentBinding.Find(Person.Human, renderer);
+            }
+            return binding;
+        }
+    }
+
+    internal sealed class GarmentBinding
+    {
+        internal IntPtr Renderer;
+        internal int Checked = -1;
+        internal (bool Sub, int Slot, int Category, int Id)? Item;
+
+        internal static (bool, int, int, int)? Find(Human human, Renderer renderer)
+        {
+            var cloth = human.Cloth;
+            if (cloth == null) return null;
+            var transform = renderer.transform;
+            // A subpiece can be a child of the main piece.
+            return Match(cloth.ClothesSubs, true) ?? Match(cloth.Clothess, false);
+
+            (bool, int, int, int)? Match(Il2CppReferenceArray<HumanCloth.Clothes> parts, bool sub)
+            {
+                if (parts == null) return null;
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    var part = parts[i];
+                    var root = part?.Obj;
+                    if (root == null || !transform.IsChildOf(root.transform)) continue;
+                    var info = part.Info;
+                    if (info != null) return (sub, i, info.Category, info.Id);
+                }
+                return null;
+            }
+        }
     }
     private sealed class EffectState
     {
@@ -93,6 +145,7 @@ internal static class CanvasStore
                     entry.LiveTextures.Clear();
                 }
                 ByCanvas[canvas.Pointer] = entry;
+                entry.Discovery++;
                 if (exiting)
                 {
                     if (!entry.ExitPending)
@@ -273,26 +326,49 @@ internal static class CanvasStore
         foreach (var state in ByCanvas.Values)
         {
             var canvas = state.Canvas;
-            if (canvas == null || !canvas.Initialized || !StrandCollision.Available(state.Person)) continue;
+            if (canvas == null || !canvas.Initialized || !StrandCollision.Collectible(state.Person)) continue;
             var surfaces = canvas.Surfaces;
             if (surfaces == null) continue;
             bool cloth = state.Group == HumanFluidFlow.GroupList.Group.Cloth;
             for (int i = 0, count = surfaces.Count; i < count; i++)
-                StrandCollision.Add(surfaces[i].Renderer, state.Person, cloth,
-                    slot: cloth ? default : new StrandSlot(state.Key, i, state.Group == HumanFluidFlow.GroupList.Group.Body));
+            {
+                var renderer = surfaces[i].Renderer;
+                if (cloth && renderer == null) continue;
+                var slot = cloth ? StrandSlot.ForCloth(state.Key, i, state.GarmentAt(renderer, i, count))
+                    : new StrandSlot(state.Key, i, state.Group == HumanFluidFlow.GroupList.Group.Body);
+                StrandCollision.Add(renderer, state.Person, cloth, slot: slot);
+            }
         }
     }
 
-    // A replacement may only inherit the original skin canvas and surface
-    // slot. Face, body, clothing and other actors are never interchangeable.
+    // Resolve only the original actor and item. VisibleSurface.Rebind then
+    // checks the vertex correspondence before transferring a triangle.
     internal readonly record struct StrandSlot(string Key, int Index, bool Body)
     {
+        private enum Kind { Skin, Cloth, Hair, Accessory }
+        private Kind Surface { get; init; }
+        private GarmentBinding Garment { get; init; }
+        internal bool Cloth => Surface == Kind.Cloth;
+        internal bool Hair => Surface == Kind.Hair;
+        internal bool Accessory => Surface == Kind.Accessory;
+        internal static StrandSlot ForCloth(string key, int index, GarmentBinding garment) =>
+            new(key, index, false) { Surface = Kind.Cloth, Garment = garment };
+        internal static StrandSlot ForHair(string key) => new(key, 0, false) { Surface = Kind.Hair };
+        internal static StrandSlot ForAccessory(string key) => new(key, 0, false) { Surface = Kind.Accessory };
+
         internal Renderer Resolve()
         {
-            if (Key == null || !ByKey.TryGetValue(Key, out var state) ||
+            if (Key == null) return null;
+            if (Hair) return WearSurfaces.ResolveStrandRenderer(Key);
+            if (Accessory) return StrandCollision.ResolveAccessory(Key);
+            if (!ByKey.TryGetValue(Key, out var state) ||
                 state.Canvas == null || !state.Canvas.Initialized) return null;
             var list = state.Canvas.Surfaces;
-            return list != null && Index < list.Count ? list[Index].Renderer : null;
+            if (list == null || Index >= list.Count) return null;
+            var renderer = list[Index].Renderer;
+            if (Cloth && (!ByCanvas.TryGetValue(state.Canvas.Pointer, out var current) || current != state ||
+                renderer == null || state.GarmentAt(renderer, Index, list.Count).Item != Garment.Item)) return null;
+            return renderer;
         }
     }
 

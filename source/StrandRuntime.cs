@@ -327,7 +327,7 @@ internal static partial class StrandRuntime
     // external shot, residual drip and secondary strand can all share a pool.
     private static void MeasurePools()
     {
-        pools.Begin(StrandConfig.PoolVolume.Value);
+        pools.Begin(StrandConfig.PoolVolume.Value, StrandConfig.PoolBeadSpacing.Value);
         foreach (var shot in shots)
         foreach (var (p, c) in shot.Contacts)
             pools.Add(c.Person, c.Face.MeshIdentity, p, c);
@@ -493,7 +493,7 @@ internal static partial class StrandRuntime
                 Side = Vector3.Dot(face.TriangleNormal(), normal) < 0 ? -1 : 1 };
             // Only native emissions have a corresponding game contact.
             // Pin clears Fresh. Surface movement never replays this impact.
-            if (Game && !eventsClosed && p.Fresh && !p.Secondary && person != null)
+            if (Game && !eventsClosed && p.Fresh && !p.Secondary && person != null && !slot.Accessory)
             {
                 if (Solver.Settings.FreeJet) CameraPour.Impact(cameraSession, person, location);
                 else NativeShotContact.Dispatch(person, location);
@@ -522,9 +522,9 @@ internal static partial class StrandRuntime
             {
                 if (c.Slot.Key != null)
                 {
-                    // A temporarily missing face is still the anchor. Never drop
-                    // the particle at its old world position into a new pose.
-                    var replacement = c.Face.Rebind(c.Slot.Resolve());
+                    // Keep the triangle and weights while the matching skin,
+                    // hair, garment or accessory is being rebuilt.
+                    var replacement = c.Face.RebindSlot(c.Slot);
                     if (replacement == null || !replacement.Read(out position)) { p.Visible = false; return; }
                     c.Face = replacement;
                     p.Placed = true;

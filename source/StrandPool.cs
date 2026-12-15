@@ -3,7 +3,7 @@ using N3 = System.Numerics.Vector3;
 namespace AL_FluidDynamics;
 
 // Decide the state of all attached drops in the same settled pose. The
-// volume test starts a pool. Only physical contact keeps the liquid together.
+// volume test starts a pool. Flowing drops stay together while touching.
 internal sealed class StrandPool
 {
     private const float Radius = .015f;
@@ -27,7 +27,7 @@ internal sealed class StrandPool
     private readonly Dictionary<(int, int, int), int> heads = new();
     private Layer[] layers = new Layer[64];
     private int count;
-    private float largest, threshold;
+    private float largest, threshold, beadSpacing;
 
     internal void Clear()
     {
@@ -39,10 +39,11 @@ internal sealed class StrandPool
 
     private static int Cell(float x) => (int)MathF.Floor(x / (2 * Radius));
 
-    internal void Begin(float entryVolume)
+    internal void Begin(float entryVolume, float spacing = .5f)
     {
         Clear();
         threshold = entryVolume;
+        beadSpacing = spacing;
     }
 
     internal void Add(object person, object mesh, StrandPoint point, Member contact)
@@ -100,6 +101,14 @@ internal sealed class StrandPool
                 }
                 float contact = p.Radius + b.Point.Radius;
                 if (squared > contact * contact) continue;
+                // A moving group can leave its next bead before clearing the
+                // previous one. Apply the same distance to two retained beads
+                // so their overlap alone does not immediately merge them.
+                if (beadSpacing < 1f && (a.Contact.Pool == Phase.Bead || b.Contact.Pool == Phase.Bead))
+                {
+                    float spacing = contact * beadSpacing;
+                    if (squared > spacing * spacing) continue;
+                }
                 int first = Root(i), second = Root(j);
                 if (first == second) continue;
                 // Keep the first deposited point as the base of a new mass.
@@ -142,7 +151,7 @@ internal sealed class StrandPool
                 if (c.Pool == Phase.Flowing) c.Pool = Phase.Ordinary;
                 continue;
             }
-            // When the moving part pulls clear of its old base, its next
+            // Once the moving part passes the spacing threshold, its next
             // innermost drop wets the surface. No new mass or points.
             // Merging two pools also leaves just one base between them.
             if (group.Bead < 0) group.Bead = i;

@@ -2,7 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net6.0</TargetFramework><LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable><ImplicitUsings>enable</ImplicitUsings><NoWarn>CS8632</NoWarn>
-    <AssemblyName>AL_FluidDynamics</AssemblyName><Version>0.1.62</Version>
+    <AssemblyName>AL_FluidDynamics</AssemblyName><Version>0.1.64</Version>
     <Deterministic>true</Deterministic><DebugType>none</DebugType>
     <PathMap>$(MSBuildProjectDirectory)=/_/AL_FluidDynamics</PathMap>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>

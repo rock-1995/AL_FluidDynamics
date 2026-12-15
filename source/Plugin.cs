@@ -13,7 +13,7 @@ public sealed class Plugin : BasePlugin
 {
     // Keep the original plugin ID for saved settings and dependent plugins.
     public const string Id = "local.al.fluidcontinuity";
-    private const string Version = "0.1.62";
+    private const string Version = "0.1.64";
     internal static ManualLogSource Logger = null!;
     internal static ConfigEntry<bool> Enabled = null!, Preserve = null!, Physics = null!, Leak = null!, Arousal = null!, Debug = null!;
     internal static ConfigEntry<float> Evaporation = null!, LeakMin = null!, LeakMax = null!, LeakChance = null!, ClothWet = null!, ClothTransparency = null!, Threshold = null!, ArousalInterval = null!;

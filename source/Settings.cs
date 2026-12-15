@@ -113,7 +113,7 @@ internal static class Settings
             SlimeMaterial.Mirror = Hidden(10, Appearance, "SlimeMirrorReflection", true);
             SlimeMaterial.MirrorStrength = Hidden(10, Appearance, "SlimeMirrorReflectionStrengthPercent", 100f, new AcceptableValueRange<float>(0, 100));
 
-            Plugin.KeepObiCollisions = Bind(10, Appearance, "KeepObiCollisionsEnabled", true, "Keep Obi collisions active",
+            Plugin.KeepObiCollisions = Bind(10, Appearance, "KeepObiCollisionsEnabled", false, "Keep Obi collisions active",
                 "Keep fluid colliders aligned with visible characters during H scenes, conversations and ALMMD. Turn off to let the game manage collisions.");
             TrailPhysics.ConfigureSettings(
                 Float(10, Appearance, "SurfaceWidthPercent", 1, 1, 100, "Obi surface thickness (%)",

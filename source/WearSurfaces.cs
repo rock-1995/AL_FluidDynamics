@@ -1,6 +1,7 @@
 using AL.H;
 using Character;
 using FluidFlow;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using Obi;
 using UnityEngine;
 using Object = UnityEngine.Object;
@@ -15,12 +16,24 @@ internal static class WearSurfaces
     {
         internal GameObject Root;
         internal PersonState Person;
+        internal string Id;
         internal readonly List<Target> Targets = new();
-        internal int Seen;
+        internal int Seen, ProvidedCount;
+
+        internal bool Matches(PersonState person, string id, Il2CppReferenceArray<Renderer> provided)
+        {
+            if (Person != person || Id != id || Root == null || Targets.Count == 0 ||
+                ProvidedCount != (provided?.Length ?? -1)) return false;
+            foreach (var target in Targets)
+                if (target.Source == null || (provided != null &&
+                    provided[target.SourceIndex]?.Pointer != target.Source.Pointer)) return false;
+            return true;
+        }
     }
     internal sealed class Target : IDisposable
     {
         internal Renderer Source;
+        internal int SourceIndex;
         internal PersonState Person;
         internal string Key;
         internal int FaceBudget, OriginalFaces;
@@ -150,17 +163,19 @@ internal static class WearSurfaces
     }
 
     private static readonly Dictionary<IntPtr,Item> Items = new();
+    private static readonly Dictionary<string, Renderer> StrandRenderers = new();
     private static readonly Dictionary<IntPtr,Target> ByCollider = new(), ByCanvas = new();
     internal static bool OwnsHairCollider(ObiColliderBase collider) => collider != null && ByCollider.ContainsKey(collider.Pointer);
     internal static Renderer VisibleRenderer(ObiColliderBase collider) =>
         ByCollider.TryGetValue(collider.Pointer, out var target) ? target.Source : null;
+    internal static Renderer ResolveStrandRenderer(string key) => StrandRenderers.GetValueOrDefault(key);
     internal static void CollectStrandSurfaces()
     {
         foreach (var item in Items.Values)
         {
-            if (!StrandCollision.Available(item.Person)) continue;
+            if (!StrandCollision.Collectible(item.Person)) continue;
             foreach (var target in item.Targets)
-                StrandCollision.Add(target.Source, item.Person, false, target);
+                StrandCollision.Add(target.Source, item.Person, false, target, CanvasStore.StrandSlot.ForHair(target.Key));
         }
     }
 
@@ -266,10 +281,17 @@ internal static class WearSurfaces
                 hair.Cmp?.rendHair ?? hair.Renderers, HairFaceBudget / hairs.Length);
         }
     }
-    private static void Add(PersonState person, GameObject root, string id, Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<Renderer> provided, int budget)
+    private static void Add(PersonState person, GameObject root, string id, Il2CppReferenceArray<Renderer> provided, int budget)
     {
-        if (Items.TryGetValue(root.Pointer, out var known) && known.Targets.Count > 0) { known.Seen = generation; return; }
-        var item = new Item { Root = root, Person = person, Seen = generation };
+        if (Items.TryGetValue(root.Pointer, out var known))
+        {
+            if (known.Matches(person, id, provided)) { known.Seen = generation; return; }
+            // A character reload can replace the renderers under the same root.
+            foreach (var target in known.Targets) { target.Snapshot(); target.Dispose(); }
+            Items.Remove(root.Pointer);
+        }
+        var item = new Item { Root = root, Person = person, Id = id, Seen = generation,
+            ProvidedCount = provided?.Length ?? -1 };
         var canvases = root.GetComponentsInChildren<FFCanvas>(true);
         var mapped = new HashSet<IntPtr>();
         foreach (var canvas in canvases)
@@ -283,9 +305,11 @@ internal static class WearSurfaces
         }
         var renderers = provided ?? root.GetComponentsInChildren<Renderer>(true);
         var seen = new HashSet<IntPtr>();
-        foreach (var r in renderers)
+        for (int index = 0; index < renderers.Length; index++)
         {
+            var r = renderers[index];
             if (r == null || mapped.Contains(r.Pointer) || !seen.Add(r.Pointer)) continue;
+            if (provided == null && IsFilmRenderer(r)) continue;
             var mesh = r.TryCast<SkinnedMeshRenderer>()?.sharedMesh ?? r.GetComponent<MeshFilter>()?.sharedMesh;
             if (mesh == null || r.sharedMaterials.Length == 0) continue;
             string path = r.name;
@@ -296,7 +320,7 @@ internal static class WearSurfaces
                 if (mesh.GetTopology(i) == MeshTopology.Triangles) faces += (int)mesh.GetIndexCount(i) / 3;
             if (faces == 0) continue;
             int queue = r.sharedMaterials.Where(m => m != null).Select(m => m.renderQueue).DefaultIfEmpty(0).Max();
-            item.Targets.Add(new() { Source = r, Person = person, OriginalFaces = faces, SourceQueue = queue,
+            item.Targets.Add(new() { Source = r, SourceIndex = index, Person = person, OriginalFaces = faces, SourceQueue = queue,
                 Key = person.Key + "/" + id + "/" + path + "/" + mesh.name });
         }
         int total = item.Targets.Sum(t => t.OriginalFaces);
@@ -326,11 +350,13 @@ internal static class WearSurfaces
         // coincident surfaces, choose a stable hair slot independently of the
         // camera's transparent-object distance sort.
         var ordered = new List<Target>();
+        StrandRenderers.Clear();
         int depth = 3001;
         foreach (var item in Items.Values)
             foreach (var t in item.Targets)
             {
                 ordered.Add(t);
+                StrandRenderers[t.Key] = t.Source;
                 depth = Math.Max(depth, t.SourceQueue + 1);
             }
         ordered.Sort((left, right) => string.CompareOrdinal(left.Key, right.Key));
@@ -527,7 +553,7 @@ internal static class WearSurfaces
         foreach (var h in Solvers.Values) if (h.Solver != null) h.Solver.remove_OnCollision(Handler);
         Solvers.Clear(); Hits.Clear();
         foreach (var item in Items.Values) foreach (var target in item.Targets) target.Dispose();
-        Items.Clear(); ByCollider.Clear(); ByCanvas.Clear();
+        Items.Clear(); StrandRenderers.Clear(); ByCollider.Clear(); ByCanvas.Clear();
         foreach (var saved in Saved.Values) Discard(saved);
         Saved.Clear(); ExitLayers.Clear();
     }

@@ -19,7 +19,8 @@ internal static class StrandConfig
     internal static ConfigEntry<float> LeakAngle, LeakVariation, LeakAirLifetime, LeakFadeDuration;
     internal static ConfigEntry<float> LeakContactRadius, LeakSlideSpeed, LeakSlideLimit, LeakPullSlide;
     internal static ConfigEntry<float> Inertia, MotionSmoothing, SwingDamping;
-    internal static ConfigEntry<float> ShedAcceleration, BridgeDistance, BridgeSeparation, SplitFraction, StrandLength, PoolVolume;
+    internal static ConfigEntry<float> ShedAcceleration, BridgeDistance, BridgeSeparation, SplitFraction, StrandLength;
+    internal static ConfigEntry<float> PoolVolume, PoolBeadSpacing;
 
     private static readonly Dictionary<ConfigEntryBase, ConfigEntryBase> leakOptions = new();
     private static ConfigEntry<float> flowMin, flowMax, durationMin, durationMax, interval, residue;
@@ -79,7 +80,9 @@ internal static class StrandConfig
         StrandLength = Float("RegrownLength", .08f, .005f, .2f, "New strand rest length (m)",
             "Unstretched length of a contact or hanging strand. The original source's stretch ratio and delay govern breakage.");
         PoolVolume = Float("PoolVolume", .3f, 0, 10, "Volume to start pooling (mL)",
-            "Count fluid within 1.5 cm on the same surface. At this volume, one droplet stays and the others flow. Once clear, droplets still touching leave another bead. Positive values affect new pools only. Set to 0 to disable pooling.");
+            "Count fluid within 1.5 cm on the same surface. At this volume, one droplet stays and the others flow. Positive values affect new pools only. Set to 0 to disable pooling.");
+        PoolBeadSpacing = Float("PoolBeadSpacing", .5f, 0, 1, "Trail bead spacing multiplier",
+            "Set how far a flowing pool moves before leaving another droplet. At 1, drops must clear the previous bead. At 0.5, the distance is half the sum of their radii. At 0, any separation counts. Smaller values give denser, shorter trails.");
 
         group = Settings.Game;
         previous = Simulation;

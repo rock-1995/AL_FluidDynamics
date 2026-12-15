@@ -114,6 +114,7 @@ internal sealed partial class VisibleSurface
     private VisibleSurface(SurfaceMesh surface, int i, int j, int k, Vector3 bary)
     {
         this.surface = surface;
+        surface.RememberLayout();
         this.i = i; this.j = j; this.k = k;
         this.bary = bary;
     }
@@ -179,9 +180,24 @@ internal sealed partial class VisibleSurface
     {
         if (surface == null || replacement == null || !Drawn(replacement)) return null;
         var next = GetMesh(replacement);
+        if (surface.Rejected(next)) return null;
         if (!next.Update()) return null;
         if (next == surface) return this;
         return surface.Compatible(next) ? new VisibleSurface(next, i, j, k, bary) : null;
+    }
+
+    // A replacement may carry hundreds of contacts. Resolve and check it
+    // once per old renderer per pose, including when it is still missing.
+    internal VisibleSurface RebindSlot(CanvasStore.StrandSlot slot)
+    {
+        if (surface == null) return null;
+        if (surface.RemapRevision != Revision)
+        {
+            surface.RemapRevision = Revision;
+            surface.Remap = Rebind(slot.Resolve())?.surface;
+        }
+        var next = surface.Remap;
+        return next == null ? null : new VisibleSurface(next, i, j, k, bary);
     }
 
     internal bool Read(out Vector3 center)
@@ -291,7 +307,7 @@ internal sealed partial class VisibleSurface
 
     private static SurfaceMesh GetMesh(Renderer renderer)
     {
-        if (!meshes.TryGetValue(renderer.Pointer, out var posed) || !posed.Matches())
+        if (!meshes.TryGetValue(renderer.Pointer, out var posed) || !posed.Exists)
         {
             posed?.Dispose();
             meshes[renderer.Pointer] = posed = new SurfaceMesh(renderer);
@@ -302,11 +318,14 @@ internal sealed partial class VisibleSurface
     private sealed class SurfaceMesh
     {
         internal readonly Renderer Renderer;
+        internal int RemapRevision = -1;
+        internal SurfaceMesh Remap;
         internal readonly bool OnCharacter;
         private readonly SkinnedMeshRenderer skin;
         private readonly MeshFilter filter;
         private Mesh original;
         private MeshLayout layout;
+        private WeakReference<SurfaceMesh> rejected;
         private Mesh baked;
         private readonly Il2CppSystem.Collections.Generic.List<Vector3> vertices = new();
         private IntPtr localData;
@@ -318,6 +337,7 @@ internal sealed partial class VisibleSurface
         private int presenceRevision = -1;
         private bool exists;
         private bool disposed;
+        private bool unreadable;
         private Bounds localBounds;
         internal Bounds Bounds;
         internal int[] Triangles;
@@ -368,7 +388,7 @@ internal sealed partial class VisibleSurface
         internal bool Update()
         {
             if (revision == Revision) return localData != IntPtr.Zero;
-            if (!Exists || !Drawn(Renderer)) { revision = Revision; localData = IntPtr.Zero; return false; }
+            if (unreadable || !Exists || !Drawn(Renderer)) { revision = Revision; localData = IntPtr.Zero; return false; }
             revision = Revision;
             matrix = Renderer.localToWorldMatrix;
             if (skin == null && localData != IntPtr.Zero) { UpdateBounds(); return true; }
@@ -384,8 +404,21 @@ internal sealed partial class VisibleSurface
             }
             else if (!readable.isReadable)
             {
-                // Bake through Unity to obtain a readable copy of an imported rigid mesh.
-                if (baked == null)
+                // Rigid ornaments with no bone data can bake to an empty mesh.
+                // Read their geometry once, then update only the transform.
+                if ((baked == null || baked.vertexCount == 0) && StrandCollision.IsAccessory(Renderer))
+                {
+                    // A queued bake may have run before the accessory was equipped.
+                    if (baked != null) Object.Destroy(baked);
+                    try { baked = RigidAccessoryMesh.Copy(original); }
+                    catch (Exception ex)
+                    {
+                        unreadable = true;
+                        Plugin.Error("Read accessory mesh " + original.name, ex);
+                        return false;
+                    }
+                }
+                else if (baked == null)
                 {
                     var temp = new GameObject("Fluid rigid mesh reader");
                     try
@@ -433,10 +466,25 @@ internal sealed partial class VisibleSurface
             return length > 0 ? new Vector3(n.X / length, n.Y / length, n.Z / length) : default;
         }
 
+        // A rigid accessory may use its readable asset directly, without
+        // ever owning a baked copy. Only save its layout on a real binding.
+        internal void RememberLayout() => layout ??= new MeshLayout(baked != null ? baked : original);
+
+        // GetMesh replaces a SurfaceMesh when its vertex layout changes.
+        // Skip baking and comparing an already rejected candidate until then.
+        internal bool Rejected(SurfaceMesh next) =>
+            rejected != null && rejected.TryGetTarget(out var previous) && previous == next;
+
         internal bool Compatible(SurfaceMesh next)
         {
-            if (layout == null || next.baked == null || !layout.Matches(next.baked)) return false;
-            next.layout ??= layout;
+            if (layout == null) return false;
+            if (next.layout == layout) return true;
+            if (!layout.Matches(next.baked != null ? next.baked : next.original))
+            {
+                rejected = new WeakReference<SurfaceMesh>(next);
+                return false;
+            }
+            next.layout = layout;
             return true;
         }
 
@@ -465,7 +513,7 @@ internal sealed partial class VisibleSurface
             if (Triangles == null)
             {
                 var readable = baked != null ? baked : original;
-                if (skin != null) layout = new MeshLayout(readable);
+                if (skin != null) layout ??= new MeshLayout(readable);
                 var indices = new List<int>();
                 for (int sub = 0; sub < readable.subMeshCount; sub++)
                     if (readable.GetTopology(sub) == MeshTopology.Triangles) indices.AddRange(readable.GetTriangles(sub).ToArray());
