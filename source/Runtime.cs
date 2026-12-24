@@ -66,7 +66,7 @@ internal static class Runtime
     }
     internal static bool Alive(Human human) => human != null && !human.Disposed && human.Component != null;
     internal static bool Shown(Human human) => Alive(human) && human.VisibleAll && human.Component.gameObject.activeInHierarchy;
-    private static void BindActor(Human human, AL.User.ActorData data)
+    internal static void BindActor(Human human, AL.User.ActorData data)
     {
         if (!Alive(human) || data == null) return;
         string key = "actor:" + data.UniqueID + ":" + data.DataID;

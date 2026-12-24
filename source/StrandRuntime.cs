@@ -19,6 +19,7 @@ internal static partial class StrandRuntime
     private static Pose? savedPose;
     private static readonly List<Shot> shots = new();
     private static readonly StrandPool pools = new();
+    private static readonly HashSet<long> branchedLeaks = new();
     private static readonly List<FlowBatch> pendingFlows = new();
     private static readonly Dictionary<Budget, (int points, int shots, int remaining, int primary)> counts = new();
     private static bool? last;
@@ -39,6 +40,7 @@ internal static partial class StrandRuntime
         private N3 position;
         private NQ rotation;
         internal bool Available, Placed;
+        internal Renderer FaceRenderer;
         internal NQ Turn;
 
         internal void Read(PersonState person, float dt)
@@ -47,6 +49,7 @@ internal static partial class StrandRuntime
             revision = VisibleSurface.Revision;
             Available = StrandCollision.Available(person);
             if (!Available) return;
+            FaceRenderer = person.Human.Face?.rendFace;
             var root = person.Human.Transform;
             var next = Numerics(root.position) / UnitsPerMetre;
             var r = root.rotation;
@@ -158,6 +161,8 @@ internal static partial class StrandRuntime
         };
         // Zero is a simultaneous burst. Every shot receives its own emission
         // sample in the calling frame, before the next simulation pass.
+        if (batch.Interval == 0 && StrandConfig.MaxLeakStrandsPerOutlet.Value > 0)
+            batch.Remaining = Math.Min(batch.Remaining, StrandConfig.MaxLeakStrandsPerOutlet.Value);
         do batch.Emit(); while (batch.Interval == 0 && batch.Remaining > 0);
         if (batch.Remaining == 0) return;
         batch.Due = Time.timeAsDouble + batch.Interval;
@@ -185,6 +190,9 @@ internal static partial class StrandRuntime
 
     internal static void Boundary()
     {
+        // Existing face deposits belong to the character. They can still be
+        // present when the player starts the water gun after leaving H.
+        if (shots.Count == 0) StrandRenderer.Hide();
         pendingFlows.Clear();
         StrandBursts.Clear();
         foreach (var s in shots)
@@ -218,6 +226,7 @@ internal static partial class StrandRuntime
 
     internal static void Wash(PersonState person)
     {
+        ClearFace(person.Human.Pointer, true, true);
         pendingFlows.RemoveAll(b => b.Person == person);
         StrandBursts.Hide(person);
         foreach (var s in shots)
@@ -244,10 +253,14 @@ internal static partial class StrandRuntime
     internal static void Clear()
     {
         scheduled = false;
+        gunTarget = null;
+        ClearWash();
+        pendingFaces.Clear();
         pendingFlows.Clear();
         StrandBursts.Clear();
         shots.Clear();
         pools.Clear();
+        branchedLeaks.Clear();
         counts.Clear();
         outlets.Clear();
         savedPose = null;
@@ -264,7 +277,9 @@ internal static partial class StrandRuntime
     {
         if (!scheduled) return;
         scheduled = false;
-        if (Enabled && !Runtime.Transitioning) Tick();
+        if (Runtime.Transitioning || WaterGunStream.Scheduled) return;
+        if (MassageScope.InWaterGun) DrawDeposits(Time.timeAsDouble);
+        else if (Enabled) Tick();
     }
 
     internal static void Tick()
@@ -273,17 +288,44 @@ internal static partial class StrandRuntime
         double now = Time.timeAsDouble;
         for (int i = pendingFlows.Count - 1; i >= 0; i--)
             if (!pendingFlows[i].Tick(now)) pendingFlows.RemoveAt(i);
-        if (shots.Count == 0) return;
+        DrawDeposits(now);
+    }
+
+    internal static void DrawDeposits(double now)
+    {
+        if (!Plugin.Enabled.Value || !StrandConfig.UseStrands.Value || Runtime.Clearing)
+        {
+            StrandRenderer.Hide();
+            return;
+        }
+        if (shots.Count == 0 && pendingFaces.Count == 0) return;
         VisibleSurface.NextPose();
         StrandCollision.Begin();
-        counts.Clear();
+        BindFaces(now, null);
         StrandRenderer.Begin();
-        MeasurePools();
+        AdvanceShots(now, null);
+        CanvasStore.FlushSlides();
+        StrandRenderer.End();
+        if (shots.Count == 0) { counts.Clear(); StrandCollision.Begin(); }
+    }
+
+    private static void AdvanceShots(double now, WaterJet water)
+    {
+        counts.Clear();
+        MeasurePools(water);
+        branchedLeaks.Clear();
         float dt = Time.deltaTime;
         // A new branch may only take spare slots. Reserve the existing
         // deposits across this whole outlet before processing its newest shot.
         foreach (var s in shots)
         {
+            if (gunTarget != null && !s.InGun) continue;
+            // Group IDs describe this pose only. Reserve the branches still
+            // attached before a newer shot can draw from the same pool.
+            if (s.Solver.SurfaceLeak)
+                foreach (var c in s.Contacts.Values)
+                    if (c.HasNeighbor && c.LastGroup != 0 && c.Branch is { BreakBefore: false, Supported: true })
+                        branchedLeaks.Add(c.LastGroup);
             var key = s.Outlet;
             counts.TryGetValue(key, out var budget);
             s.Existing = s.Primary = 0;
@@ -301,13 +343,14 @@ internal static partial class StrandRuntime
         for (int n = shots.Count - 1; n >= 0; n--)
         {
             var s = shots[n];
+            if (gunTarget != null && !s.InGun) continue;
             var key = s.Outlet;
             var used = counts[key];
             used.remaining -= s.Existing;
             used.primary -= s.Primary;
             counts[key] = used;
-            int limit = (s.Flow ? Plugin.NativeMaxParticles : Plugin.GameMaxParticles).Value;
-            int cap = (s.Flow ? StrandConfig.MaxLeakStrandsPerOutlet : StrandConfig.MaxGameStrandsPerOutlet).Value;
+            int limit = s.Face != null ? FaceCapacity : (s.Flow ? Plugin.NativeMaxParticles : Plugin.GameMaxParticles).Value;
+            int cap = s.Face != null ? 0 : (s.Flow ? StrandConfig.MaxLeakStrandsPerOutlet : StrandConfig.MaxGameStrandsPerOutlet).Value;
             if ((cap > 0 && used.shots >= cap) || used.points >= limit)
             { shots.RemoveAt(n); continue; }
             s.AvailablePoints = limit - used.points - used.remaining;
@@ -317,20 +360,24 @@ internal static partial class StrandRuntime
             { shots.RemoveAt(n); continue; }
             used.shots++;
             counts[key] = used;
-            StrandRenderer.Add(s.Solver);
+            StrandRenderer.Add(s.Solver, whiteOpacity: s.Face != null ? 0 :
+                s.Flow ? 1f - .01f * StrandConfig.LeakWhiteTransparency.Value : -1f);
         }
-        StrandRenderer.End();
-        if (shots.Count == 0) { counts.Clear(); StrandCollision.Begin(); }
     }
 
     // Read last frame's settled contacts before any shot moves. A pour,
     // external shot, residual drip and secondary strand can all share a pool.
-    private static void MeasurePools()
+    private static void MeasurePools(WaterJet water)
     {
+        pools.TrackIdle = StrandConfig.IdleDropLifetime.Value > 0 || water != null;
         pools.Begin(StrandConfig.PoolVolume.Value, StrandConfig.PoolBeadSpacing.Value);
         foreach (var shot in shots)
-        foreach (var (p, c) in shot.Contacts)
-            pools.Add(c.Person, c.Face.MeshIdentity, p, c);
+        {
+            if (gunTarget != null && !shot.InGun) continue;
+            foreach (var (p, c) in shot.Contacts)
+                if (gunTarget == null || c.Person == gunTarget) pools.Add(p, c);
+        }
+        if (water != null) WaterGunStream.JoinPools(water, pools);
         pools.Resolve();
         pools.Clear();
     }
@@ -347,9 +394,24 @@ internal static partial class StrandRuntime
         internal Contact Touch;
         internal N3 TouchPosition;
         internal float ClosestGap;
-        internal N3 BeforeSlide;
+        internal N3 BeforeSlide, FaceVelocity;
+        internal float FaceIdle;
         internal bool Shed;
+        internal bool FaceAnchor;
         internal StrandPoint Branch;
+
+        internal bool ResolveFace(Renderer current, out bool changed)
+        {
+            changed = false;
+            if (!FaceAnchor) return true;
+            if (current == null) return false;
+            if (Face.Renderer == current) return true;
+            var replacement = Face.Rebind(current);
+            if (replacement == null) return false;
+            Face = replacement;
+            changed = true;
+            return true;
+        }
     }
 
     private sealed partial class Shot
@@ -363,9 +425,9 @@ internal static partial class StrandRuntime
         internal readonly bool Flow;
         internal readonly StrandSolver Solver;
         internal readonly Dictionary<StrandPoint, Contact> Contacts = new();
-        internal bool Reposition;
+        internal bool Reposition, InGun;
         internal int AvailablePoints, Existing, Primary;
-        internal Budget Outlet => new(Flow && Plugin.ShareLeakageLimit.Value ? null : Owner, Route, Flow);
+        internal Budget Outlet => new(Face == null && Flow && Plugin.ShareLeakageLimit.Value ? null : Owner, Route, Flow);
         private readonly Transform anchor;
         private readonly Pose pose;
         private N3 launch;
@@ -376,6 +438,7 @@ internal static partial class StrandRuntime
         private readonly bool worldDown;
         private readonly Action<StrandPoint, float> collide;
         private double time;
+        private float stepSeconds;
 
         internal Shot(PersonState owner, PersonState sender, int route, IntPtr source, Transform tr, Pose local,
             bool flow, float scale)
@@ -395,6 +458,7 @@ internal static partial class StrandRuntime
                 r.NextSingle(), r.NextSingle(), r.NextSingle());
             Sample(out var origin, out var velocity);
             Solver = new(StrandConfig.Create(amount, leak: flow), origin, velocity) { MouthSource = flow && route == 2 };
+            Solver.Settings.Residual = flow;
             collide = Collide;
             if (Plugin.Debug.Value) Plugin.Trace($"Strand start game={Game}, route={route}, flow={Flow}, owner={owner.Key}, origin={origin}, v={velocity}, rate={Solver.Settings.FlowRate}.");
         }
@@ -483,17 +547,19 @@ internal static partial class StrandRuntime
         {
             if (!p.Visible) return;
             var face = StrandCollision.Hit(Unity(p.Previous * UnitsPerMetre), Unity(p.Position * UnitsPerMetre),
-                (Flow ? StrandConfig.LeakContactRadius : StrandConfig.ContactRadius).Value * UnitsPerMetre,
+                (Face != null ? p.Radius : (Flow ? StrandConfig.LeakContactRadius : StrandConfig.ContactRadius).Value) * UnitsPerMetre,
                 Sender, p.ReattachTime > 0, Solver.MouthSource && (p.ReattachTime > 0 || p == Solver.Points[0]),
-                out var person, out var location, out var normal, out var slot);
+                out var person, out var location, out var normal, out var slot, paint: Face == null && !InGun && !p.Rinsed,
+                skipBodyOnly: Flow && !Solver.MouthSource && Face == null);
             if (face == null) return;
             if (Solver.Settings.FreeJet && Contacts.Count == 0 && Plugin.Debug.Value)
                 Plugin.Trace($"Camera impact frame={Time.frameCount}, age={Solver.Age:F3}, position={location}, surface={face.Renderer?.name ?? "world"}.");
             Contacts[p] = new Contact { Face = face, Person = person, Start = time, Slot = slot,
+                FaceAnchor = person != null && face.Renderer != null && face.Renderer == person.Human.Face?.rendFace,
                 Side = Vector3.Dot(face.TriangleNormal(), normal) < 0 ? -1 : 1 };
             // Only native emissions have a corresponding game contact.
             // Pin clears Fresh. Surface movement never replays this impact.
-            if (Game && !eventsClosed && p.Fresh && !p.Secondary && person != null && !slot.Accessory)
+            if (!InGun && Game && !eventsClosed && p.Fresh && !p.Secondary && person != null && !slot.Accessory)
             {
                 if (Solver.Settings.FreeJet) CameraPour.Impact(cameraSession, person, location);
                 else NativeShotContact.Dispatch(person, location);
@@ -509,14 +575,18 @@ internal static partial class StrandRuntime
 
         private void ReadAnchor(StrandPoint p, Contact c, float dt)
         {
+            c.Slid = false;
+            c.SlideDelta = default;
             p.AnchorTurn = NQ.Identity;
             if (c.Person != null)
             {
+                if (InGun && c.Person != gunTarget) { p.Visible = false; return; }
                 ref var pose = ref c.Person.StrandPose;
                 pose.Read(c.Person, dt);
                 if (!pose.Available) { p.Visible = false; return; }
                 p.AnchorTurn = pose.Turn;
-                p.Placed = Reposition || pose.Placed;
+                if (!c.ResolveFace(pose.FaceRenderer, out var changed)) { p.Visible = false; return; }
+                p.Placed = Reposition || pose.Placed || changed;
             }
             if (!c.Face.Read(out var position))
             {
@@ -531,6 +601,7 @@ internal static partial class StrandRuntime
                 }
                 else if (!c.Face.Exists)
                 {
+                    if (Face != null) { p.Volume = p.Radius = 0; p.Visible = false; Contacts.Remove(p); return; }
                     Contacts.Remove(p);
                     p.Unpin(Solver.Settings.ReattachDelay);
                     p.Visible = true;
@@ -555,12 +626,12 @@ internal static partial class StrandRuntime
             }
             var center = c.BeforeSlide - c.Offset;
             StrandMotion.SampleAnchor(p, p.AnchorDelta, dt, false, Solver.Settings);
-            float limit = (Flow ? StrandConfig.LeakSlideLimit : StrandConfig.SlideLimit).Value;
-            // A bead still tracks its triangle. Flowing contacts have no
-            // finite slide budget. A zero limit remains an explicit lock.
-            bool flowing = c.Pool == StrandPool.Phase.Flowing;
-            float remaining = c.Pool == StrandPool.Phase.Bead || limit <= 0 ? 0 :
-                flowing ? float.PositiveInfinity : limit - c.Travel;
+            float limit = Face != null ? float.PositiveInfinity : (Flow ? StrandConfig.LeakSlideLimit : StrandConfig.SlideLimit).Value;
+            // Only independent drops spend a finite slide budget. Retained
+            // beads track their own surface, even in a multi-actor pool.
+            bool flowing = c.Pool == StrandPool.Phase.Flowing || p.Rinsed;
+            float remaining = flowing ? float.PositiveInfinity :
+                c.Pool == StrandPool.Phase.Bead ? 0 : limit - c.Travel;
             if (remaining > 0 && dt > 0)
             {
                 var list = Solver.Points;
@@ -575,21 +646,48 @@ internal static partial class StrandRuntime
                 if (i + 1 < list.Count && !list[i + 1].BreakBefore && !list[i + 1].Gap && list[i + 1].Visible)
                     pull += Tension(list[i + 1].Position - p.Position, list[i + 1].RestLength);
                 var gravity = Solver.Settings.Gravity;
-                float speed = (Flow ? StrandConfig.LeakSlideSpeed : StrandConfig.SlideSpeed).Value;
-                if (flowing) speed *= c.SpeedScale;
+                float speed = Face?.Speed ?? (Flow ? StrandConfig.LeakSlideSpeed : StrandConfig.SlideSpeed).Value;
+                if (flowing)
+                {
+                    if (speed == 0) speed = Flow ? StrandPool.LeakSpeed : StrandPool.ShotSpeed;
+                    speed *= c.SpeedScale;
+                }
                 float tension = (Flow ? StrandConfig.LeakPullSlide : StrandConfig.PullSlide).Value;
                 var drip = StrandRegrowth.Slide(gravity, p.AnchorAcceleration, Solver.Settings.Inertia, speed);
-                var shift = StrandRegrowth.SurfaceVelocity(drip, pull * tension, normal, flowing) * dt;
+                var velocity = StrandRegrowth.SurfaceVelocity(drip, pull * tension, normal, flowing);
+                if (p.Rinsed)
+                {
+                    // A hit entrains this deposit, even if it used to be the
+                    // fixed bead at the end of a trail.
+                    p.ClearTrail();
+                    velocity = StrandRegrowth.SurfaceVelocity(-N3.UnitY * p.WashSpeed, default, normal, true);
+                }
+                else if (Face != null && !FollowFace(p, c, normal, dt, ref velocity)) return;
+                var shift = velocity * dt;
                 float distance = shift.Length();
                 if (distance > remaining) shift *= remaining / distance;
                 if (distance > 0 && c.Person != null)
                 {
                     var position = Unity(center * UnitsPerMetre);
-                    var moved = c.Face.Slide(position, Unity(shift * UnitsPerMetre));
+                    var slot = c.Slot;
+                    var start = c.Face.Weights;
+                    var moved = c.Face.Slide(position, Unity(shift * UnitsPerMetre), ref slot, Face != null);
                     if (moved.Read(out var at))
                     {
-                        c.Face = moved;
+                        if (c.Face != moved && c.Touch != null && moved.SharesSkinVertex(c.Touch.Face))
+                            c.Touch = null;
                         float movedDistance = (at - position).magnitude / UnitsPerMetre;
+                        // Ignore the round trip through world and solver coordinates.
+                        if (movedDistance > 1e-6f)
+                        {
+                            c.Slid = true;
+                            if (!InGun && !p.Rinsed && Face == null && StrandConfig.PaintOnContact.Value && Plugin.SkinPaintRadius.Value > 0)
+                                CanvasStore.QueueSlide(c.Person, c.Slot, c.Face, start, slot, moved, at - position);
+                        }
+                        if (c.Face != moved)
+                            c.FaceAnchor = moved.Renderer != null && moved.Renderer == c.Person.StrandPose.FaceRenderer;
+                        c.Face = moved;
+                        c.Slot = slot;
                         c.Travel += movedDistance;
                         center = Numerics(at) / UnitsPerMetre;
                         var direction = Numerics(moved.TriangleNormal()) * c.Side;
@@ -603,6 +701,7 @@ internal static partial class StrandRuntime
                 }
             }
             var next = center + c.Offset;
+            c.SlideDelta = next - c.BeforeSlide;
             p.AnchorDelta = next - p.Position;
             p.Pin(next, normal);
         }
@@ -615,6 +714,7 @@ internal static partial class StrandRuntime
             // AL can poll camera input while scaled animation time is stopped.
             // Limit the alternate clock to this mode and this kind of jet.
             if (Solver.Settings.FreeJet && dt == 0 && CameraPour.Active(cameraSession)) dt = Time.unscaledDeltaTime;
+            stepSeconds = dt;
             if (Solver.RootPinned)
             {
                 if (Solver.Settings.FreeJet)
@@ -658,6 +758,7 @@ internal static partial class StrandRuntime
                     points[0].Position = root;
                 }
                 StrandMotion.Follow(points, dt <= 0, settings);
+                if (Solver.SurfaceLeak && dt > 0) DrainOverhang(dt);
                 Regrow(dt);
             }
             Reposition = false;
@@ -703,7 +804,8 @@ internal static partial class StrandRuntime
         {
             var points = Solver.Points;
             StrandMotion.Classify(points);
-            float lifetime = (Flow ? Plugin.DripLifetime : Plugin.GameLifetime).Value;
+            float lifetime = Face?.Lifetime ?? (Flow ? Plugin.DripLifetime : Plugin.GameLifetime).Value;
+            float idleLimit = Face != null ? 0 : StrandConfig.IdleDropLifetime.Value;
             // Keep the root slot even for a limit of one. A moving drop has
             // priority over the source residue when the budget is exhausted.
             for (int i = 1; i <= points.Count; i++)
@@ -717,23 +819,32 @@ internal static partial class StrandRuntime
                     age = (float)(now - c.Start);
                     expiry = Plugin.GroundLifetime.Value;
                 }
+                else if (Face != null && c != null)
+                {
+                    c.FaceIdle = c.Pool == StrandPool.Phase.Flowing && c.Slid ? 0 : c.FaceIdle + stepSeconds;
+                    age = c.FaceIdle;
+                }
                 else if (!p.Supported)
                 {
                     age = p.Age - p.LastSupported;
-                    expiry = (Flow ? StrandConfig.LeakAirLifetime : StrandConfig.AirLifetime).Value;
+                    expiry = Face != null ? .4f : (Flow ? StrandConfig.LeakAirLifetime : StrandConfig.AirLifetime).Value;
                 }
                 // Secondary chains are appended after all original packets.
                 // Keep space for the root (visited last) and older originals.
                 int reserve = p.Secondary ? primaryReserve + (points[0].Volume > 0 ? 1 : 0) : 0;
-                if (used + reserve >= limit || (expiry > 0 && age >= expiry))
+                if (p.Rinsed) p.WashLeft -= stepSeconds;
+                if (used + reserve >= limit || (expiry > 0 && age >= expiry) || (p.Rinsed && p.WashLeft <= 0) ||
+                    (c?.Person != null && c.ExpiredIdle(points, index, stepSeconds, idleLimit)))
                 {
                     Remove(index);
                     if (index != 0) i--;
                     continue;
                 }
                 used++;
-                float fade = Math.Min(expiry, (Flow ? StrandConfig.LeakFadeDuration : StrandConfig.FadeDuration).Value);
+                float fade = Math.Min(expiry, Face != null ? (p.Supported ? 1f : .1f) :
+                    (Flow ? StrandConfig.LeakFadeDuration : StrandConfig.FadeDuration).Value);
                 p.Fade = fade > 0 ? Math.Clamp((expiry - age) / fade, 0, 1) : 1;
+                if (p.Rinsed) p.Fade = Math.Min(p.Fade, 5 * p.WashLeft / p.WashDuration);
             }
         }
     }

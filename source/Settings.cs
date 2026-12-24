@@ -8,6 +8,7 @@ internal sealed class ConfigurationManagerAttributes
     public string DispName;
     public int? Order;
     public bool? Browsable;
+    public Action<ConfigEntryBase> CustomDrawer;
 }
 
 internal static class Settings
@@ -23,7 +24,7 @@ internal static class Settings
     internal const string Clothing = Arousal;
     internal const string Diagnostics = "09 Diagnostics";
     private static readonly string[] Groups = { General, Persistence, Game, Residual, Variation, Appearance, Flow, Arousal, Diagnostics,
-        "10 Strand simulation", "11 Strand contact", "12 Strand appearance" };
+        "10 Strand simulation", "11 Strand contact", "12 Strand appearance", WaterGunStream.GroupName };
     private static ConfigFile config;
     private static readonly HashSet<ConfigDefinition> existing = new();
     private static readonly Dictionary<int, string> legacySections = new();
@@ -40,7 +41,7 @@ internal static class Settings
         try
         {
             Plugin.Enabled = Bind(1, General, "Enabled", true, "Enable plugin",
-                "Enable fluid simulation, surface trails and persistence. The game still handles massage and water gun effects.");
+                "Enable fluid simulation, surface trails, persistence and the water gun replacement. Massage keeps its original effects.");
             StaticStains.Show = Bind(8, General, "ShowStaticSemenTextures", false, "Show static semen stains",
                 "Show the game's fixed stains on the face, body and clothing. Turn off to hide existing stains and stop new ones. Dynamic trails remain active.");
 
@@ -101,10 +102,10 @@ internal static class Settings
             Plugin.DripOffsetZ = Float(4, Residual, "PhysicalLocalOffsetZ", 0, -.2f, .2f, "Leak outlet Z offset (AL units)",
                 "Move the leak origin along the outlet's local Z axis. An offset of 0.01 equals 1 mm.");
 
-            SlimeMaterial.OriginalAppearance = Bind(10, Appearance, "UseOriginalGameAppearance", true, "Use original game appearance",
-                "Use the game's cooler colors for strands and its original fluid material in Obi mode. Enable native refraction for strands separately in group 12.");
+            SlimeMaterial.OriginalAppearance = Bind(10, Appearance, "UseOriginalGameAppearance", false, "Use original game appearance",
+                "Use the original fluid material in Obi mode. For the legacy strand shader, also enable native refraction in group 12.");
             SlimeMaterial.Transparency = Float(10, Appearance, "TransparencyPercent", 17.90393f, 0, 100, "3D fluid transparency (%)",
-                "Higher values make the fluid more transparent. Set to 100 to hide it. Native refraction in group 12 limits the effect of intermediate values.");
+                "Control overall 3D fluid visibility. Set to 100 to hide it. Use White transparency in group 12 to remove only the white tint. The legacy native shader limits intermediate values.");
             Plugin.GroundLifetime = Float(10, Appearance, "GroundLifetimeSeconds", 57.64192f, 0, 600, "Floor droplet lifetime (s)",
                 "Count from when each droplet settles on the floor. Changes apply to existing droplets using their original settling times. Set to 0 for no time limit.");
 
@@ -131,7 +132,7 @@ internal static class Settings
                 "Paint flowing trails where droplets or camera pours touch hair. Strand collisions with hair in group 11 also require this setting.");
             Plugin.HairPaintRadius = Float(8, Flow, "HairPaintRadius", .02f, 0, 2, "Hair trail radius (AL units)",
                 "Paint hair within this radius of a hair contact, including camera pours. A radius of 0.01 equals 1 mm. Set to 0 to stop new marks.");
-            Plugin.HairOpacity = Float(8, Flow, "HairOpacity", .3930131f, 0, 1, "Hair trail opacity",
+            Plugin.HairOpacity = Float(8, Flow, "HairOpacity", .1790393f, 0, 1, "Hair trail opacity",
                 "Set the maximum opacity of hair trails from 0 to 1. A value of 0 hides trails while fluid continues to flow.");
 
             Plugin.Arousal = Bind(6, Arousal, "Enabled", true, "Enable clothing wetness from arousal",
@@ -162,6 +163,7 @@ internal static class Settings
             RemoveLegacy(4, "PhysicalParticleInterval");
             RemoveLegacy(4, "PhysicalDownwardSpeed");
             StrandConfig.Configure(config);
+            WaterGunStream.Configure(config);
             // Migrate the former strand default only on the first load with
             // regrowth. A later manual choice of 81 must survive a restart.
             if (StrandConfig.UseStrands.Value && !WasSaved(StrandConfig.SplitFraction.Definition)
@@ -226,8 +228,7 @@ internal static class Settings
 
     private static ConfigEntry<T> Bind<T>(int oldGroup, string group, string key, T value, string label, string description, AcceptableValueBase range = null)
     {
-        var entry = config.Bind(group, key, value, new ConfigDescription(description, range,
-            new ConfigurationManagerAttributes { DispName = label, Order = order-- }));
+        var entry = config.Bind(group, key, value, NumericInput.Describe(key, label, order--, description, range));
         if (legacySections.TryGetValue(oldGroup, out string oldSection))
         {
             var old = new ConfigDefinition(oldSection, key);

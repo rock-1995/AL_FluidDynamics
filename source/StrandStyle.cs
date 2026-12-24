@@ -44,10 +44,11 @@ internal static class StrandSurface
     }
 }
 
-internal sealed class StrandGeometry
+internal sealed partial class StrandGeometry
 {
     internal Vector3[] Positions = Array.Empty<Vector3>(), Normals = Array.Empty<Vector3>();
     internal Vector4[] Tangents = Array.Empty<Vector4>();
+    internal Vector2[] CrossSection = Array.Empty<Vector2>();
     internal int[] Indices = Array.Empty<int>();
     internal int Vertices, Count;
     private StrandStyle style;
@@ -60,6 +61,10 @@ internal sealed class StrandGeometry
     internal void Begin(StrandStyle value)
     {
         Vertices = Count = 0;
+        strays.Clear();
+        contacts.Clear();
+        sections.Clear();
+        residual = false;
         style = value;
         if (circle.Length == value.Sides) return;
         circle = new Vector2[value.Sides];
@@ -70,9 +75,21 @@ internal sealed class StrandGeometry
         }
     }
 
-    internal void Add(StrandSolver solver, float fade)
+    private float opacity;
+    private bool residual;
+
+    internal void UseDepositStyle(StrandStyle value)
+    {
+        // All tubes in one submission share the same ring layout.
+        value.Sides = style.Sides;
+        style = value;
+    }
+
+    internal void Add(StrandSolver solver, float fade, float whiteOpacity = -1)
     {
         if (fade <= 0) return;
+        opacity = whiteOpacity;
+        residual = solver.Settings.Residual;
         scale = style.Width * fade;
         clock = solver.Age * style.Frequency;
         uint id = unchecked((uint)RuntimeHelpers.GetHashCode(solver) * 2654435761u);
@@ -88,16 +105,55 @@ internal sealed class StrandGeometry
             // Draw the short gap to the outlet only while ejecting. Its
             // zero-mass root stays disconnected in the physics solver.
             float outlet = 0;
-            if (begin == 1 && solver.Settings.FreeJet && solver.Emitting && solver.JetReaches(points[0].Position))
+            if (begin == 1 && solver.Settings.FreeJet && solver.Emitting && solver.JetReaches(points[0].Position)
+                && ReachesOutlet(points, i, solver.Settings.MaxStrandLength))
             {
                 outlet = Radius(points[1]);
                 begin = 0;
             }
-            Fragment(points, begin, i, outlet);
+            var start = points[begin];
+            if (i - begin == 1 && Settled(start))
+                strays.Add(new(start, scale, opacity, residual));
+            else
+            {
+                Fragment(points, begin, i, outlet, solver.SurfaceLeak);
+                RecordContacts(points, begin, i);
+            }
         }
     }
 
+    // The short connection to a camera nozzle is visual only, but including
+    // it must not take a visible jet past its length limit.
+    private static bool ReachesOutlet(List<StrandPoint> points, int end, float limit)
+    {
+        float length = 0;
+        for (int i = 1; i < end; i++)
+            length += Vector3.Distance(points[i - 1].Position, points[i].Position);
+        return length <= limit && limit > 0;
+    }
+
     private static float Radius(StrandPoint point) => point.Radius * point.Fade;
+
+    // Water has no links in the solver. A jet or overlapping drops may
+    // share a visible surface without transferring tension or velocity.
+    internal void AddWater(List<StrandPoint> points)
+    {
+        opacity = 0;
+        residual = false;
+        scale = style.Width;
+        seed = 0;
+        noiseScale = style.NoiseMin;
+        int first = 0;
+        while (first < points.Count)
+        {
+            int end = first + 1;
+            while (end < points.Count && !points[end].BreakBefore) end++;
+            if (points[first].Pinned) Trail(points, first, end);
+            else Fragment(points, first, end, 0);
+            RecordContacts(points, first, end);
+            first = end;
+        }
+    }
 
     private static float Smooth(float x)
     {
@@ -137,7 +193,7 @@ internal sealed class StrandGeometry
         return MathF.Max(.25f, MathF.Pow(s, -style.Thinning));
     }
 
-    private void Fragment(List<StrandPoint> points, int first, int end, float outlet)
+    private void Fragment(List<StrandPoint> points, int first, int end, float outlet, bool surfaceLeak = false)
     {
         int n = end - first;
         if (arc.Length < n) Array.Resize(ref arc, Math.Max(32, n * 2));
@@ -159,12 +215,7 @@ internal sealed class StrandGeometry
         // Preserve every bend and pin. Distribute the remaining samples along
         // arc length, skipping redundant rings on very short fragments.
         int extras = Math.Max(0, Math.Min(style.Samples, 1 + (int)MathF.Ceiling(length * 8 / style.Wavelength)) - n);
-        if (centers.Length < n + extras)
-        {
-            int capacity = Math.Max(64, (n + extras) * 2);
-            Array.Resize(ref centers, capacity);
-            Array.Resize(ref radii, capacity);
-        }
+        PrepareCenters(n + extras);
         var axis = Unit(points[end - 1].Position - start.Position, Vector3.UnitY);
         var u = Side(axis);
         var v = Vector3.Cross(axis, u);
@@ -180,6 +231,18 @@ internal sealed class StrandGeometry
             allocated = total;
             float wa = Envelope(a), wb = Envelope(b);
             float ra = (i == 1 && outlet > 0 ? outlet : Radius(a)) * scale, rb = Radius(b) * scale;
+            // A deposited trail already has the width of the liquid. Avoid
+            // swelling every interior pin. On free sections let the end
+            // shaping return as a clear neck opens between the packets.
+            float span = arc[i] - arc[i - 1];
+            float shape = 1;
+            if (a.TrailTag != 0 && b.TrailTag != 0) shape = 0;
+            else if (surfaceLeak)
+            {
+                float small = MathF.Min(Radius(a), Radius(b));
+                shape = a.Pinned && b.Pinned ? 0 :
+                    Smooth((span - Radius(a) - Radius(b)) / MathF.Max(1e-6f, small));
+            }
             for (int j = i == 1 ? 0 : 1; j <= steps; j++)
             {
                 float t = (float)j / steps;
@@ -193,13 +256,18 @@ internal sealed class StrandGeometry
                     float offset = Noise(k + seed + 17);
                     p += amp * (u * MathF.Sin(phase + offset) + .5f * v * MathF.Sin(.73f * phase + offset + 1.7f));
                 }
-                float d = (arc[i] - arc[i - 1]) * t;
-                float width = neck + (next - neck) * t;
-                if ((a.Pinned || i == 1) && !(i == 1 && outlet > 0))
-                    width = Bulge(width, a.Pinned ? style.Anchor : style.Tip, d, ra);
-                if (b.Pinned || i == n - 1)
-                    width = Bulge(width, b.Pinned ? style.Anchor : style.Tip, arc[i] - arc[i - 1] - d, rb);
-                float radius = (ra + (rb - ra) * t) * width * (1 + style.Variation * Noise(s / noiseScale + seed));
+                float radius = ra + (rb - ra) * t;
+                if (shape > 0)
+                {
+                    float d = span * t;
+                    float width = neck + (next - neck) * t;
+                    if ((a.Pinned || i == 1) && !(i == 1 && outlet > 0))
+                        width = Bulge(width, a.Pinned ? style.Anchor : style.Tip, d, ra);
+                    if (b.Pinned || i == n - 1)
+                        width = Bulge(width, b.Pinned ? style.Anchor : style.Tip, span - d, rb);
+                    float shaped = radius * width * (1 + style.Variation * Noise(s / noiseScale + seed));
+                    radius = shape == 1 ? shaped : radius + shape * (shaped - radius);
+                }
                 if (count > 0 && Vector3.DistanceSquared(p, centers[count - 1]) < 1e-12f)
                 {
                     radii[count - 1] = MathF.Max(radii[count - 1], radius);
@@ -254,14 +322,18 @@ internal sealed class StrandGeometry
             Array.Resize(ref Positions, capacity);
             Array.Resize(ref Normals, capacity);
             Array.Resize(ref Tangents, capacity);
+            Array.Resize(ref CrossSection, capacity);
         }
         if (indices > Indices.Length) Array.Resize(ref Indices, Math.Max(indices, Math.Max(6144, Indices.Length * 2)));
     }
 
-    private void Vertex(Vector3 p, Vector3 normal, Vector3 tangent)
+    private void Vertex(Vector3 p, Vector3 normal, Vector3 tangent, float radius)
     {
         Positions[Vertices] = p;
         Normals[Vertices] = normal;
+        // UV0 carries radius in millimetres. A round cap retains the sphere
+        // radius up to the pole, even where the ring itself closes to a point.
+        CrossSection[Vertices] = new(radius * 1000f, opacity);
         Tangents[Vertices++] = new(tangent, 1);
     }
 
@@ -272,7 +344,7 @@ internal sealed class StrandGeometry
         Indices[Count++] = c;
     }
 
-    private void Ring(Vector3 center, Vector3 axis, Vector3 u, float r, float slope, bool join)
+    private void Ring(Vector3 center, Vector3 axis, Vector3 u, float r, float slope, bool join, float radius)
     {
         Vector3 v = Vector3.Cross(axis, u);
         float inv = 1 / MathF.Sqrt(1 + slope * slope);
@@ -281,7 +353,7 @@ internal sealed class StrandGeometry
         {
             var c = circle[j];
             var radial = c.X * u + c.Y * v;
-            Vertex(center + r * radial, (radial - slope * axis) * inv, c.X * v - c.Y * u);
+            Vertex(center + r * radial, (radial - slope * axis) * inv, c.X * v - c.Y * u, radius);
             int a = baseIndex + j, b = baseIndex + (j + 1) % m;
             if (join)
             {
@@ -295,14 +367,15 @@ internal sealed class StrandGeometry
     private void Tube(int n, Vector3 p, float r)
     {
         int cap = Math.Max(2, (circle.Length + 3) / 4);
+        if (residual) RecordSections(n, p, r, cap);
         Reserve(n + 2 * (cap - 1));
         var axis = n > 1 ? Unit(centers[1] - p, Vector3.UnitY) : Vector3.UnitY;
         var u = Side(axis);
-        Vertex(p - r * axis, -axis, u);
+        Vertex(p - r * axis, -axis, u, r);
         for (int j = cap - 1; j > 0; j--)
         {
             float a = j * MathF.PI / (2 * cap);
-            Ring(p - r * MathF.Sin(a) * axis, axis, u, r * MathF.Cos(a), MathF.Tan(a), j != cap - 1);
+            Ring(p - r * MathF.Sin(a) * axis, axis, u, r * MathF.Cos(a), MathF.Tan(a), j != cap - 1, r);
         }
         for (int i = 0; i < n; i++)
         {
@@ -323,16 +396,25 @@ internal sealed class StrandGeometry
                 if (i > 0 && i + 1 < n)
                     slope = (radii[i + 1] - radii[i - 1]) /
                         (Vector3.Distance(p, centers[i - 1]) + Vector3.Distance(p, centers[i + 1]));
+                else
+                {
+                    // This ring is shared with the round cap. Bisect its
+                    // radial normal and the slope of the adjacent taper.
+                    int j = i == 0 ? 1 : i - 1;
+                    float dr = i == 0 ? radii[j] - r : r - radii[j];
+                    float ds = Vector3.Distance(p, centers[j]);
+                    slope = dr / (ds + MathF.Sqrt(ds * ds + dr * dr));
+                }
             }
-            Ring(p, axis, u, r, slope, true);
+            Ring(p, axis, u, r, slope, true, r);
         }
         for (int j = 1; j < cap; j++)
         {
             float a = j * MathF.PI / (2 * cap);
-            Ring(p + r * MathF.Sin(a) * axis, axis, u, r * MathF.Cos(a), -MathF.Tan(a), true);
+            Ring(p + r * MathF.Sin(a) * axis, axis, u, r * MathF.Cos(a), -MathF.Tan(a), true, r);
         }
         int tip = Vertices, m = circle.Length, last = tip - m;
-        Vertex(p + r * axis, axis, u);
+        Vertex(p + r * axis, axis, u, r);
         for (int j = 0; j < m; j++) Face(last + j, last + (j + 1) % m, tip);
     }
 }

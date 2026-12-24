@@ -11,10 +11,12 @@ internal sealed class StrandSettings
     internal float FlowRate = 4f, EmissionDuration = .15f, EmissionInterval = .025f;
     internal float ResidueFraction = .08f, Density = 1f, Compliance = .01f;
     internal float Viscosity = 14f, AirDrag = .6f, VolumeRedistributionRate = .8f;
+    // Two centimetres per unit, including viscosity assigned by a face emitter.
+    internal float MaxStrandLength => Viscosity / 50f;
     internal float Inertia = .35f, MotionSmoothing = .05f, SwingDamping = 1.5f;
     internal float BreakStretchRatio = 1.5f, BreakDelay = 3f, MaxRadius = .03f;
     internal float RootReleaseDelay = 5f, ReattachDelay = .1f;
-    internal bool FreeJet;
+    internal bool FreeJet, Residual;
     internal float FixedSimulationDelta = 1f / 60f;
     internal int MaxPoints = 32, ConstraintIterations = 2, MaxSimulationSubsteps = 4;
     internal N3 Gravity = new(0, -4.9f, 0);
@@ -27,6 +29,31 @@ internal sealed class StrandPoint
     internal bool Pinned, RootPinned, BreakBefore, Fresh, Visible = true;
     internal float Fade = 1f;
     internal bool Supported, Secondary;
+    internal float HangingTime;
+    internal float WashDuration = -1, WashLeft, WashSpeed;
+    internal bool Rinsed => WashDuration >= 0;
+    // A previous deposit can be held by a different solver or by the water
+    // gun. Numeric keys never keep a washed or recycled drop alive.
+    internal long TrailTag, TrailFrom;
+    internal void ClearTrail() => TrailTag = TrailFrom = 0;
+    internal bool Follows(StrandPoint other) => TrailTag != 0 && other.TrailTag != 0 &&
+        (TrailFrom == other.TrailTag || other.TrailFrom == TrailTag);
+    internal static bool FilmReaches(float ra, float rb, float distanceSquared)
+    {
+        // A deposited neck can stretch one more small diameter before it
+        // dries into separate beads. Never use this reach to start a pool.
+        float reach = ra + rb + 3 * MathF.Min(ra, rb);
+        return distanceSquared < reach * reach;
+    }
+    // One smaller radius of clear space can be spanned by a short neck.
+    // Physics uses unscaled radii, rendering uses the visible radii.
+    internal static bool WithinTrail(float ra, float rb, float distanceSquared)
+    {
+        float reach = ra + rb + MathF.Min(ra, rb);
+        return distanceSquared <= reach * reach;
+    }
+    internal static bool WithinTrail(StrandPoint a, StrandPoint b, float distanceSquared) =>
+        WithinTrail(a.Radius * a.Fade, b.Radius * b.Fade, distanceSquared);
     internal float LastSupported;
     // On a support the velocity is sampled from the skin. On a hanging point
     // it is the velocity of the frame in which Velocity is integrated.
@@ -80,6 +107,7 @@ internal sealed class StrandPoint
         // Keep relative velocity while another support holds the strand.
         // LeaveFrame adds the old support velocity only after the last release.
         Fresh = Pinned = RootPinned = false;
+        ClearTrail();
         Normal = N3.Zero;
         Previous = Position;
         ReattachTime = cooldown;
@@ -99,6 +127,7 @@ internal sealed class StrandSolver
     internal bool Emitting { get; private set; }
     internal bool RootPinned => Points[0].RootPinned;
     internal bool MouthSource;
+    internal bool SurfaceLeak => Settings.Residual && !MouthSource;
 
     // Integrate applies gravity before exponential drag. Sum that same
     // recurrence over the flight time, including the first gravity step.
@@ -134,7 +163,7 @@ internal sealed class StrandSolver
         launch = velocity;
         remaining = settings.EmissionDuration;
         Emitting = remaining > 0;
-        Points = new List<StrandPoint>(settings.MaxPoints)
+        Points = new List<StrandPoint>(Math.Min(256, settings.MaxPoints))
         {
             new() { Position = root, Previous = root, Pinned = true, RootPinned = true }
         };
@@ -209,12 +238,16 @@ internal sealed class StrandSolver
             UpdateVolumes(h);
             if (BreakEdges(h)) ReleaseUnsupported();
             UpdateRadii();
-            if (onFreeStep == null) continue;
             // Fresh points can hit other surfaces straight away. The contact
             // handler ignores only the source during the initial cooldown.
-            foreach (var p in Points)
-                if (!p.Pinned && !p.Placing && (p.ReattachTime <= 0 || p.Fresh)) onFreeStep(p, h);
+            if (onFreeStep != null)
+                foreach (var p in Points)
+                    if (!p.Pinned && !p.Placing && (p.ReattachTime <= 0 || p.Fresh)) onFreeStep(p, h);
+            LimitLength();
+            if (SurfaceLeak && Points.Count > 1) DrainTails(h);
         }
+        // Moving anchors and new contact strands can change on a render-only frame.
+        if (steps == 0) LimitLength();
         if (steps == Settings.MaxSimulationSubsteps) accumulator = MathF.Min(accumulator, h);
     }
 
@@ -233,7 +266,7 @@ internal sealed class StrandSolver
 
     // Breaks and quota removals may cut the last support before another
     // render callback. Convert relative velocity to world velocity once.
-    private void ReleaseUnsupported()
+    internal void ReleaseUnsupported()
     {
         for (int first = 0, end; first < Points.Count; first = end)
             if (!SupportedPiece(Points, first, out end))
@@ -242,11 +275,11 @@ internal sealed class StrandSolver
 
     private void Feed(float h)
     {
-        float interval = Math.Clamp(Settings.EmissionInterval, .01f, 1f);
+        float interval = Settings.EmissionInterval;
         double time = Math.Min(h, remaining);
         remaining -= time;
         pending += time;
-        while (pending >= interval - 1e-8f)
+        while (pending >= interval - Math.Min(1e-8, interval * 1e-6))
         {
             if (!Emit(interval))
             {
@@ -267,7 +300,7 @@ internal sealed class StrandSolver
         var first = Points[1];
         float interval = MathF.Max(Settings.FixedSimulationDelta, Settings.EmissionInterval);
         float reach = MathF.Max(first.RestLength, launch.Length() * interval)
-            * MathF.Max(1.1f, Settings.BreakStretchRatio);
+            * MathF.Max(1, Settings.BreakStretchRatio);
         return N3.DistanceSquared(first.Position, origin) <= reach * reach;
     }
 
@@ -276,7 +309,7 @@ internal sealed class StrandSolver
         float volume = Settings.FlowRate * seconds;
         if (sourceCount >= Settings.MaxPoints || volume <= 0) return false;
         var root = Points[0];
-        float residue = volume * Math.Clamp(Settings.ResidueFraction, 0, .5f);
+        float residue = volume * Math.Clamp(Settings.ResidueFraction, 0, 1);
         float speed = launch.Length();
         float rest = MathF.Max(.001f, speed * seconds);
         N3 origin = root.Position;
@@ -301,7 +334,7 @@ internal sealed class StrandSolver
 
     private void Integrate(float h, int remainingSteps)
     {
-        float density = MathF.Max(.01f, Settings.Density);
+        float density = Settings.Density;
         float viscous = 1 - MathF.Exp(-MathF.Max(0, Settings.Viscosity) * h);
         float drag = MathF.Exp(-MathF.Max(0, Settings.AirDrag) * h);
         float swingDrag = drag * MathF.Exp(-Settings.SwingDamping * h);
@@ -345,13 +378,14 @@ internal sealed class StrandSolver
         for (int i = 1; i < Points.Count; i++)
         {
             var p = Points[i];
-            p.Stretch = p.BreakBefore || p.Placing ? 1 : N3.Distance(p.Position, Points[i - 1].Position) / p.RestLength;
+            p.Stretch = p.BreakBefore || p.Placing || !Points[i - 1].Visible ? 1 :
+                N3.Distance(p.Position, Points[i - 1].Position) / p.RestLength;
         }
     }
 
     private void SolveLengths(float h)
     {
-        float alpha = MathF.Max(1e-6f, Settings.Compliance) / (h * h);
+        float alpha = MathF.Max(0, Settings.Compliance) / (h * h);
         for (int iteration = 0; iteration < Settings.ConstraintIterations; iteration++)
         for (int i = 1; i < Points.Count; i++)
         {
@@ -377,8 +411,11 @@ internal sealed class StrandSolver
     private float Span(int i)
     {
         var p = Points[i];
-        float left = i > 0 && !p.BreakBefore && !p.Gap ? N3.Distance(p.Position, Points[i - 1].Position) : 0;
-        float right = i + 1 < Points.Count && !Points[i + 1].BreakBefore && !Points[i + 1].Gap
+        // A hidden contact may still be at the old location. Its distance
+        // must not thin the visible strand or draw volume across the gap.
+        float left = i > 0 && !p.BreakBefore && !p.Gap && Points[i - 1].Visible
+            ? N3.Distance(p.Position, Points[i - 1].Position) : 0;
+        float right = i + 1 < Points.Count && !Points[i + 1].BreakBefore && !Points[i + 1].Gap && Points[i + 1].Visible
             ? N3.Distance(p.Position, Points[i + 1].Position) : 0;
         return MathF.Max(.0005f, .5f * (left + right));
     }
@@ -390,7 +427,7 @@ internal sealed class StrandSolver
         {
             var a = Points[i - 1];
             var b = Points[i];
-            if (b.BreakBefore || a.RootPinned || b.RootPinned || a.Placing || b.Placing) continue;
+            if (b.BreakBefore || a.RootPinned || b.RootPinned || a.Placing || b.Placing || !a.Visible || !b.Visible) continue;
             float sa = Span(i - 1), sb = Span(i);
             float transfer = rate * (a.Volume * sb - b.Volume * sa) / (sa + sb);
             transfer = Math.Clamp(transfer, -.25f * b.Volume, .25f * a.Volume);
@@ -399,13 +436,90 @@ internal sealed class StrandSolver
         }
     }
 
-    internal void SeparateAt(int index)
+    internal void Cut(int index)
     {
         var point = Points[index];
         point.BreakBefore = true;
         point.Stretch = 1;
         point.StrainTime = 0;
         sourceCount = Math.Min(sourceCount, index);
+    }
+
+    internal void SeparateAt(int index)
+    {
+        Cut(index);
+        ReleaseUnsupported();
+        UpdateRadii();
+    }
+
+    // A short, one-ended thread can hang at equilibrium without ever
+    // exceeding its stretch ratio. Time the neck only while the free run
+    // actually ends in air. A span between two supports is a bridge.
+    private void DrainTails(float h)
+    {
+        bool broken = false;
+        for (int first = 0, end; first < Points.Count; first = end)
+        {
+            int left = -1, right = -1;
+            bool settled = true;
+            end = first;
+            do
+            {
+                var p = Points[end];
+                if (!p.Visible || p.Gap || p.Placing) settled = false;
+                if (p.Pinned)
+                {
+                    if (left < 0) left = end;
+                    right = end;
+                }
+                end++;
+            }
+            while (end < Points.Count && !Points[end].BreakBefore);
+            var a = Points[first];
+            var b = Points[end - 1];
+            if (settled && left > first && !Points[left].RootPinned)
+                broken |= DrainNeck(a, left, h);
+            else a.HangingTime = 0;
+            if (settled && right >= first && right < end - 1 && !Points[right].RootPinned)
+                broken |= DrainNeck(b, right + 1, h);
+            else b.HangingTime = 0;
+        }
+        if (!broken) return;
+        ReleaseUnsupported();
+        UpdateRadii();
+    }
+
+    private bool DrainNeck(StrandPoint tip, int edge, float h)
+    {
+        tip.HangingTime += h;
+        if (tip.HangingTime < Settings.BreakDelay) return false;
+        tip.HangingTime = 0;
+        Cut(edge);
+        return true;
+    }
+
+    // Measure the settled polyline after collisions. A cut leaves all particles
+    // on their own side of the gap and starts a fresh length budget at its tip.
+    private void LimitLength()
+    {
+        float limit = Settings.MaxStrandLength, length = 0;
+        bool broken = false;
+        for (int i = 1; i < Points.Count; i++)
+        {
+            var a = Points[i - 1];
+            var b = Points[i];
+            if (b.BreakBefore || b.Gap || a.Placing || b.Placing || !a.Visible || !b.Visible)
+            {
+                length = 0;
+                continue;
+            }
+            length += N3.Distance(a.Position, b.Position);
+            if (length <= limit && limit > 0) continue;
+            Cut(i);
+            broken = true;
+            length = 0;
+        }
+        if (!broken) return;
         ReleaseUnsupported();
         UpdateRadii();
     }
@@ -413,7 +527,7 @@ internal sealed class StrandSolver
     private bool BreakEdges(float h)
     {
         bool broken = false;
-        float threshold = MathF.Max(1.1f, Settings.BreakStretchRatio);
+        float threshold = MathF.Max(1, Settings.BreakStretchRatio);
         for (int i = 1; i < Points.Count; i++)
         {
             var p = Points[i];
@@ -426,13 +540,10 @@ internal sealed class StrandSolver
             }
             p.StrainTime += h;
             if (p.StrainTime < Settings.BreakDelay) continue;
-            p.BreakBefore = true;
+            Cut(i);
             broken = true;
-            p.Stretch = 1;
-            sourceCount = Math.Min(sourceCount, i);
             // The new piece starts with cleared strain timers. Keep its
             // volume, velocity, surface bindings and visual coordinates.
-            p.StrainTime = 0;
             while (i + 1 < Points.Count && !Points[i + 1].BreakBefore) Points[++i].StrainTime = 0;
         }
         return broken;

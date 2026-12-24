@@ -23,7 +23,8 @@ internal static class StrandMotion
 
     // AL can place the cast on successive frames, then change pose or swap
     // the skin. Wait one actor discovery interval after the last discontinuity.
-    // Only the connected piece is held. Hidden anchors keep their bindings.
+    // A missing anchor keeps its binding, but cannot keep renewing the
+    // placement timer on the visible side of another support.
     internal static void Prepare(List<StrandPoint> points, float dt)
     {
         for (int first = 0, end; first < points.Count; first = end)
@@ -39,8 +40,9 @@ internal static class StrandMotion
                 if (p.Gap && (!p.Pinned || !seenPin))
                     CloseReleasedGap(points, first, i, end);
                 seenPin |= p.Pinned;
+                if (!p.Visible) continue;
                 remaining = MathF.Max(remaining, p.PlacementTime - dt);
-                if (p.Pinned && (!p.Visible || p.Placed || Jumped(p.AnchorDelta, dt)))
+                if (p.Pinned && (p.Placed || Jumped(p.AnchorDelta, dt)))
                     remaining = .25f;
             }
             if (!supported) continue;
@@ -48,7 +50,7 @@ internal static class StrandMotion
             {
                 var p = points[i];
                 p.Placed = false;
-                p.PlacementTime = remaining;
+                p.PlacementTime = p.Visible ? remaining : .25f;
                 if (!p.Placing) continue;
                 p.ResetMotion();
                 p.Velocity = default;
@@ -129,13 +131,12 @@ internal static class StrandMotion
             }
             int left = -1;
             float span = 0;
-            bool placing = points[first].Placing;
-            bool reset = resetMotion || placing;
             for (int i = first; i < end; i++)
             {
                 var point = points[i];
                 if (left >= 0) span += point.RestLength;
                 if (!point.Pinned) continue;
+                bool reset = resetMotion || point.Placing;
                 if (reset) point.ResetMotion();
                 if (left < 0)
                 {
@@ -147,6 +148,8 @@ internal static class StrandMotion
                 {
                     float distance = 0;
                     var a = points[left];
+                    bool placing = a.Placing || point.Placing;
+                    bool visible = a.Visible && point.Visible;
                     // While one end is in transit keep the middle with the
                     // first support. Exclude the temporary offset from the old
                     // chord so the peer's eventual move isn't applied twice.
@@ -168,6 +171,9 @@ internal static class StrandMotion
                         if (apart)
                         {
                             CarryEnd(points[j], a, true, inertia);
+                            // This is still a bridge. Keep its saved shape for
+                            // reunion without drawing a frozen half-strand.
+                            points[j].Visible = visible;
                             continue;
                         }
                         distance += points[j].RestLength;
@@ -180,7 +186,7 @@ internal static class StrandMotion
                             shift += N3.Transform(offset, NQ.Slerp(a.AnchorTurn, point.AnchorTurn, t)) - offset;
                         }
                         var speed = N3.Lerp(a.AnchorVelocity, point.AnchorVelocity, t);
-                        Carry(points[j], shift, speed, a.Visible && point.Visible, reset, inertia);
+                        Carry(points[j], shift, speed, visible, resetMotion || placing, inertia);
                     }
                 }
                 left = i;
@@ -188,7 +194,7 @@ internal static class StrandMotion
             }
             var last = points[left];
             for (int j = left + 1; j < end; j++)
-                CarryEnd(points[j], last, reset, inertia);
+                CarryEnd(points[j], last, resetMotion || last.Placing, inertia);
         }
     }
 

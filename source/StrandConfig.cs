@@ -17,10 +17,11 @@ internal static class StrandConfig
     internal static ConfigEntry<int> FlowCount;
     internal static ConfigEntry<float> FlowInterval;
     internal static ConfigEntry<float> LeakAngle, LeakVariation, LeakAirLifetime, LeakFadeDuration;
+    internal static ConfigEntry<float> LeakWhiteTransparency;
     internal static ConfigEntry<float> LeakContactRadius, LeakSlideSpeed, LeakSlideLimit, LeakPullSlide;
     internal static ConfigEntry<float> Inertia, MotionSmoothing, SwingDamping;
     internal static ConfigEntry<float> ShedAcceleration, BridgeDistance, BridgeSeparation, SplitFraction, StrandLength;
-    internal static ConfigEntry<float> PoolVolume, PoolBeadSpacing;
+    internal static ConfigEntry<float> PoolVolume, PoolBeadSpacing, IdleDropLifetime;
 
     private static readonly Dictionary<ConfigEntryBase, ConfigEntryBase> leakOptions = new();
     private static ConfigEntry<float> flowMin, flowMax, durationMin, durationMax, interval, residue;
@@ -35,8 +36,7 @@ internal static class StrandConfig
         string group = Simulation, previous = null;
         ConfigEntry<T> Bind<T>(string key, T value, string label, string description, AcceptableValueBase range = null) where T : struct
         {
-            var entry = config.Bind(group, key, value, new ConfigDescription(description, range,
-                new ConfigurationManagerAttributes { DispName = label, Order = order-- }));
+            var entry = config.Bind(group, key, value, NumericInput.Describe(key, label, order--, description, range));
             if (previous != null) Settings.MoveFrom(previous, entry);
             return entry;
         }
@@ -54,16 +54,16 @@ internal static class StrandConfig
         substeps = Int("MaxSimulationSubsteps", 4, 1, 32, "Maximum steps per frame",
             "Limit how many simulation steps can run in one frame when the frame rate drops.");
 
-        Inertia = Float("Inertia", .84716153f, 0, 2, "Inertia multiplier",
+        Inertia = Float("Inertia", 1.3100437f, 0, 2, "Inertia multiplier",
             "How strongly attached fluid responds to motion. Use 1 for full inertia or 0 to disable inertia and motion shedding.");
-        MotionSmoothing = Float("MotionSmoothing", .05f, 0, .5f, "Motion smoothing (s)",
+        MotionSmoothing = Float("MotionSmoothing", .008733623f, 0, .5f, "Motion smoothing (s)",
             "Smooth changes in attachment velocity to reduce animation jitter. Set to 0 for no smoothing.");
-        SwingDamping = Float("SwingDamping", 1.5f, 0, 30, "Swing damping (1/s)",
+        SwingDamping = Float("SwingDamping", 0, 0, 30, "Swing damping (1/s)",
             "Higher values stop swinging sooner. At 0, only drag and viscosity slow the swing.");
 
         group = Contact;
         PaintOnContact = Bind("PaintOnContact", true, "Paint on contact",
-            "Leave wet marks on paintable surfaces using the trail settings in group 07.");
+            "Leave wet marks on contact and along skin slides using the trail settings in group 07. Sliding only fills dry pixels.");
         HitGround = Bind("HitGround", true, "Collide with the ground",
             "Check for ground contact along each droplet's path.");
         HitHair = Bind("HitHair", true, "Collide with hair",
@@ -73,16 +73,19 @@ internal static class StrandConfig
             "Start tracking contact when an opposing surface comes within this distance of a droplet. Set to 0 to disable contact strands.");
         BridgeSeparation = Float("BridgeSeparation", .002f, 0, .05f, "Separation to form a strand (m)",
             "Form a strand when the gap between the surfaces increases by this much from its smallest value since contact. At 0, any separation counts. Droplet sliding alone never triggers a strand.");
-        ShedAcceleration = Float("ShedAcceleration", 4.1921396f, 0, 80, "Shedding acceleration (m/s²)",
+        ShedAcceleration = Float("ShedAcceleration", 1.5f, 0, 80, "Shedding acceleration (m/s²)",
             "A droplet sheds a hanging strand when motion pulls it along or away from the surface at this acceleration. Set to 0 to disable motion shedding.");
         SplitFraction = Float("SplitFraction", .5f, 0, .95f, "Volume fraction for new strands",
             "Share of the droplet transferred to a contact or hanging strand. Both share the original lifetime and particle limit. Set to 0 to disable both effects.");
         StrandLength = Float("RegrownLength", .08f, .005f, .2f, "New strand rest length (m)",
-            "Unstretched length of a contact or hanging strand. The original source's stretch ratio and delay govern breakage.");
-        PoolVolume = Float("PoolVolume", .3f, 0, 10, "Volume to start pooling (mL)",
-            "Count fluid within 1.5 cm on the same surface. At this volume, one droplet stays and the others flow. Positive values affect new pools only. Set to 0 to disable pooling.");
-        PoolBeadSpacing = Float("PoolBeadSpacing", .5f, 0, 1, "Trail bead spacing multiplier",
-            "Set how far a flowing pool moves before leaving another droplet. At 1, drops must clear the previous bead. At 0.5, the distance is half the sum of their radii. At 0, any separation counts. Smaller values give denser, shorter trails.");
+            "Rest length before stretching. The viscosity of the source limits the total length. Stretch and delay can break the strand sooner.");
+        PoolVolume = Float("PoolVolume", .17467248f, 0, 10, "Volume to start pooling (mL)",
+            "Add the volumes of all connected deposits across sources, surfaces and characters. A pool keeps flowing while connected. A single drop can qualify on its own. Set to 0 to disable pooling.");
+        PoolBeadSpacing = Float("PoolBeadSpacing", .18340611f, 0, 1, "Trail bead spacing multiplier",
+            "Spacing between deposits at the trailing edge, relative to the sum of two radii. At 0 any separation counts. Smaller values leave denser trails. Spacing does not change pooling distance.");
+
+        IdleDropLifetime = Float("IdleDropLifetime", 10, 0, 600, "Stationary single droplet lifetime (s)",
+            "Remove a stationary, unlinked droplet on a character after this many seconds alone. Sliding, touching another droplet or joining a strand resets the timer. Set to 0 to disable this timer.");
 
         group = Settings.Game;
         previous = Simulation;
@@ -121,7 +124,7 @@ internal static class StrandConfig
         compliance = Float("Compliance", .01f, .000001f, 1, "Stretch compliance (s²/g)",
             "Lower values make strands harder to stretch.");
         viscosity = Float("Viscosity", 14, 0, 100, "Viscous damping (1/s)",
-            "Reduce relative motion between neighboring particles along a strand.");
+            "Damp relative motion and allow 2 cm of continuous strand per unit. At 7 the limit is 14 cm. At 14 it is 28 cm. Zero leaves separate drops. Stretch can break the strand sooner.");
         drag = Float("AirDrag", .6f, 0, 100, "Air drag (1/s)",
             "Higher values slow airborne droplets more quickly.");
         redistribution = Float("VolumeRedistributionRate", .8f, 0, 100, "Volume redistribution rate (1/s)",
@@ -151,10 +154,10 @@ internal static class StrandConfig
             "Check for surfaces within this radius along each droplet's path. Larger values detect more contacts.");
         reattach = Float("ReattachDelay", .1f, 0, 5, "Reattachment delay (s)",
             "Wait this long after detaching before attaching again. New droplets ignore only the emitter for at least 0.05 s.");
-        SlideSpeed = Float("SlideSpeed", .008733625f, 0, 1, "Surface slide speed (m/s)",
-            "Base speed at which attached droplets slide downhill.");
+        SlideSpeed = Float("SlideSpeed", StrandPool.ShotSpeed, 0, 1, "Surface slide speed (m/s)",
+            "Downhill speed for attached drops. At zero, independent drops stop and flowing pools use the default speed.");
         SlideLimit = Float("SlideLimit", .01f, 0, 1, "Surface slide distance limit (m)",
-            "Total distance an ordinary droplet can slide. Flowing pools can exceed a positive limit. At 0, all droplets stay on their original triangles.");
+            "Total distance an independent drop can slide. At 0 it stays in place. A flowing pool ignores this limit, including zero.");
         PullSlide = Float("PullSlide", 1.0480349f, 0, 20, "Slide rate under tension (1/s)",
             "How strongly neighboring particles pull an attached droplet along the surface. Set to 0 to disable sliding under tension.");
 
@@ -190,13 +193,15 @@ internal static class StrandConfig
             "Initial speed for spitting, timed leaks and withdrawal before the speed multiplier.");
         Settings.MoveFrom(Simulation, LeakSpeed, .25f);
         Settings.MoveFrom(Simulation, MaxLeakStrandsPerOutlet);
+        LeakWhiteTransparency = Float("WhiteTransparencyPercent", 50, 0, 100, "Leak white transparency (%)",
+            "Set white transparency for timed leaks, spitting and withdrawal independently of group 12. Set to 100 for clear fluid.");
         LeakAngle = Copy(EmissionVariation.Angle, label: "Maximum leak angle (degrees)",
             text: "Maximum random deviation from the launch direction. Set to 0 for no deviation.");
         LeakVariation = Copy(EmissionVariation.Speed, label: "Leak speed variation (%)",
             text: "Random variation after the speed multiplier. A value of 20 gives 80% to 120% of the adjusted speed. Set to 0 for no variation.");
 
         leakOptions.Clear();
-        leakOptions.Add(flowMin, Copy(flowMin));
+        leakOptions.Add(flowMin, Copy(flowMin, 0f, sharedSection: null));
         leakOptions.Add(flowMax, Copy(flowMax));
         leakOptions.Add(durationMin, Copy(durationMin, .3f));
         leakOptions.Add(durationMax, Copy(durationMax, .4f));
@@ -209,7 +214,13 @@ internal static class StrandConfig
         leakOptions.Add(gravity, Copy(gravity, 2f));
         leakOptions.Add(density, Copy(density));
         leakOptions.Add(compliance, Copy(compliance, .002f));
-        leakOptions.Add(viscosity, Copy(viscosity, 24f));
+        var leakViscosity = Copy(viscosity, 7f, sharedSection: null);
+        // The new leak tint is saved on the first upgrade. An explicit choice
+        // of 24 after that must survive subsequent launches.
+        if (!Settings.WasSaved(LeakWhiteTransparency.Definition) &&
+            (!Settings.WasSaved(leakViscosity.Definition) || leakViscosity.Value == 24f))
+            leakViscosity.Value = viscosity.Value * .5f;
+        leakOptions.Add(viscosity, leakViscosity);
         leakOptions.Add(drag, Copy(drag));
         leakOptions.Add(redistribution, Copy(redistribution));
         leakOptions.Add(radius, Copy(radius));
@@ -225,8 +236,8 @@ internal static class StrandConfig
 
         LeakContactRadius = Copy(ContactRadius);
         leakOptions.Add(reattach, Copy(reattach, .14f, sharedSection: null));
-        LeakSlideSpeed = Copy(SlideSpeed, .02183406f, sharedSection: null);
-        LeakSlideLimit = Copy(SlideLimit, .08296943f, sharedSection: null);
+        LeakSlideSpeed = Copy(SlideSpeed, StrandPool.LeakSpeed, sharedSection: null);
+        LeakSlideLimit = Copy(SlideLimit, .14847162f, sharedSection: null);
         LeakPullSlide = Copy(PullSlide, .5f, sharedSection: Contact);
     }
 
@@ -244,7 +255,7 @@ internal static class StrandConfig
             FlowRate = amount * Sample(flowMin, flowMax),
             EmissionDuration = Sample(durationMin, durationMax),
             EmissionInterval = Value(interval),
-            MaxPoints = Random.Shared.Next(Math.Min(min, max), Math.Max(min, max) + 1),
+            MaxPoints = (int)Random.Shared.NextInt64(Math.Min(min, max), (long)Math.Max(min, max) + 1),
             ResidueFraction = Value(residue),
             RootReleaseDelay = Value(release),
             Gravity = new N3(0, -Value(gravity), 0),

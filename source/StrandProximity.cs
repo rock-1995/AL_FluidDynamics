@@ -194,11 +194,16 @@ internal sealed partial class VisibleSurface
             other = GetMesh(renderer);
         if (!other.Update() || other.Bounds.SqrDistance(new Vector3(position.X, position.Y, position.Z)) > best)
             return null;
-        bool same = other == surface;
-        int hit = other.Lookup().Opposite(position, normal, same ? i : -1, same ? j : -1,
-            same ? k : -1, ref best, out var w);
+        var lookup = other.Lookup();
+        int x = -1, y = -1, z = -1;
+        if (other.Body?.Topology is { } skin && skin == surface?.Body?.Topology)
+        {
+            var map = skin.Nodes[surface.Part];
+            x = map[i]; y = map[j]; z = map[k];
+        }
+        else if (other == surface) { x = i; y = j; z = k; }
+        int hit = lookup.Opposite(position, normal, x, y, z, ref best, out var w);
         if (hit < 0) return null;
-        var t = other.Triangles;
-        return new VisibleSurface(other, t[hit], t[hit+1], t[hit+2], new Vector3(w.X, w.Y, w.Z));
+        return new VisibleSurface(other, hit, new Vector3(w.X, w.Y, w.Z));
     }
 }

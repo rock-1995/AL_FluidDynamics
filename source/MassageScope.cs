@@ -17,6 +17,9 @@ internal static class MassageScope
     internal static bool Active { get; private set; }
     private static OilScene scene;
     private static WaterGunScene waterGun;
+    internal static bool InWaterGun => waterGun is not null;
+    private static AL.Heroine gunActor;
+    private static IntPtr gunModel;
     // UniTask returns through a hidden buffer. OilScene.Parameter is exactly
     // one Human pointer (8 bytes), passed by value like CancellationToken.
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -53,8 +56,22 @@ internal static class MassageScope
     internal static bool IsOil(ObiSolver solver) => solver != null &&
         (solver.GetComponent<OilCollision>() != null || solver.GetComponentInParent<OilScene>(true) != null);
 
-    private static void EnterWaterGun(WaterGunScene __instance)
-    { waterGun = __instance; try { Suspend(); } catch (Exception ex) { Plugin.Error("Suspend for water gun", ex); } }
+    private static void EnterWaterGun(WaterGunScene __instance, AL.Heroine __1)
+    {
+        waterGun = __instance;
+        gunActor = __1;
+        gunModel = IntPtr.Zero;
+        try
+        {
+            if (Plugin.Enabled.Value)
+            {
+                if (__1 != null) Runtime.BindActor(__1.Human, __1.BaseData);
+                CanvasStore.EnterGun(__1?.Human);
+            }
+        }
+        catch (Exception ex) { Plugin.Error("Water gun canvases", ex); }
+        try { Suspend(); } catch (Exception ex) { Plugin.Error("Suspend for water gun", ex); }
+    }
 
     private static void Suspend()
     {
@@ -68,8 +85,8 @@ internal static class MassageScope
         StaticStains.Refresh();
         WearSurfaces.Suspend();
         AdhesionSolver.SuspendForMassage();
-        StrandRenderer.Hide();
-        if (Plugin.Debug.Value) Plugin.Trace("Native liquid mode: original effects restored; plugin updates suspended.");
+        if (!InWaterGun) StrandRenderer.Hide();
+        if (Plugin.Debug.Value) Plugin.Trace("Native liquid mode: ordinary fluid updates suspended.");
     }
 
     internal static void Poll()
@@ -78,7 +95,31 @@ internal static class MassageScope
         if (scene != null && scene.IsDisposed) scene = null;
         // OpenExe activates the object before its first await; CloseExeAsync
         // deactivates it only after native liquid and UI cleanup has finished.
-        if (waterGun != null && !waterGun.gameObject.activeSelf) waterGun = null;
+        if (waterGun is not null && (waterGun == null || !waterGun.gameObject.activeSelf))
+        {
+            waterGun = null;
+            gunActor = null;
+            gunModel = IntPtr.Zero;
+            try { CanvasStore.LeaveGun(); } catch (Exception ex) { Plugin.Error("Restore water gun canvases", ex); }
+        }
+        try
+        {
+            if (waterGun != null && waterGun._isWaterGunInit && gunActor != null && Plugin.Enabled.Value)
+            {
+                var human = waterGun._obiCollision?._human;
+                if (Runtime.Alive(human) && human.Pointer != gunModel)
+                {
+                    // The gun may instantiate a different detail model after OpenExe.
+                    Runtime.BindActor(human, gunActor.BaseData);
+                    gunModel = human.Pointer;
+                }
+            }
+            WaterGunStream.Poll(waterGun);
+            // Opening and closing the gun do not move the character. Keep the
+            // regular pose update until the spray can share that frame.
+            if (InWaterGun && !WaterGunStream.Scheduled) StrandRuntime.Schedule();
+        }
+        catch (Exception ex) { Plugin.Error("Water gun scene", ex); }
         if (scene != null || waterGun != null) return;
         Active = false;
         scene = null;

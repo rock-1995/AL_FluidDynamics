@@ -5,7 +5,7 @@ using UnityEngine;
 
 namespace AL_FluidDynamics;
 
-internal static class CanvasStore
+internal static partial class CanvasStore
 {
     private sealed class SavedTexture
     {
@@ -41,6 +41,8 @@ internal static class CanvasStore
         internal readonly Dictionary<string, SavedTexture> Saved = new();
         internal readonly Dictionary<string, IntPtr> LiveTextures = new();
         internal int Discovery;
+        internal VisibleSurface.BodySkin Skin;
+        internal List<SkinStroke> Strokes;
         private GarmentBinding[] garments;
 
         // A garment can be rebuilt with a new renderer, or a different item
@@ -110,6 +112,21 @@ internal static class CanvasStore
         finally { WearSurfaces.CaptureHExit(person, human); }
     }
 
+    private static string GeometryKey(FFCanvas canvas)
+    {
+        string geometry = "";
+        var surfaces = canvas.Surfaces;
+        if (surfaces == null) return geometry;
+        for (int s = 0; s < surfaces.Count; s++)
+        {
+            var surface = surfaces[s];
+            var renderer = surface.Renderer;
+            var mesh = surface.Mesh;
+            geometry += "|" + (renderer != null ? renderer.name : "") + ":" + (mesh != null ? mesh.name : "") + ":" + surface.UVSet;
+        }
+        return geometry;
+    }
+
     private static void Scan(PersonState person, Human human, bool exiting, bool acceptExit)
     {
         var list = human.FluidFlow?.List;
@@ -122,16 +139,7 @@ internal static class CanvasStore
             {
                 var canvas = canvases[i];
                 if (canvas == null || !canvas.Initialized) continue;
-                string geometry = "";
-                if (canvas.Surfaces != null)
-                    for (int s = 0; s < canvas.Surfaces.Count; s++)
-                    {
-                        var surface = canvas.Surfaces[s];
-                        var renderer = surface.Renderer;
-                        var mesh = surface.Mesh;
-                        geometry += "|" + (renderer != null ? renderer.name : "") + ":" + (mesh != null ? mesh.name : "") + ":" + surface.UVSet;
-                    }
-                string key = person.Key + "/" + group + "/" + i + geometry;
+                string key = person.Key + "/" + group + "/" + i + GeometryKey(canvas);
                 if (!ByKey.TryGetValue(key, out var entry))
                     ByKey[key] = entry = new() { Person = person, Canvas = canvas, Key = key, Group = (HumanFluidFlow.GroupList.Group)group };
                 else if (entry.Canvas?.Pointer != canvas.Pointer)
@@ -146,6 +154,12 @@ internal static class CanvasStore
                 }
                 ByCanvas[canvas.Pointer] = entry;
                 entry.Discovery++;
+                if (!exiting && entry.Group == HumanFluidFlow.GroupList.Group.Body &&
+                    StrandRuntime.Enabled && !human.IsReloading && person.Human.Pointer == human.Pointer)
+                {
+                    entry.Skin ??= new VisibleSurface.BodySkin();
+                    entry.Skin.Observe(canvas, key);
+                }
                 if (exiting)
                 {
                     if (!entry.ExitPending)
@@ -252,6 +266,7 @@ internal static class CanvasStore
     }
     internal static void AfterInitialize(FFCanvas canvas)
     {
+        if (gunCanvases.TryGetValue(canvas.Pointer, out var gun)) gun.ResetLive();
         if (MassageScope.Active) return;
         WearSurfaces.AfterInitialize(canvas);
         if (Plugin.Keep && !Runtime.Transitioning && ByCanvas.TryGetValue(canvas.Pointer, out var entry) &&
@@ -414,9 +429,7 @@ internal static class CanvasStore
         float radius = Plugin.SkinPaintRadius.Value;
         if (radius <= 0 || !Runtime.Shown(person.Human)) return;
         var human = person.Human;
-        var settings = human.FileStatus.FFSkin;
-        if (settings.Scale == 0 && settings.NormalScale == 0 && settings.HighlightSize == 0)
-            AL.PropertyData.Instance._ffMaterial.H[0].Update(human.FluidFlow.Skin);
+        EnableSkinPaint(human);
         var sims = human.FluidFlow?.List?.GetSimulator();
         foreach (var entry in Effects.Values)
         {
@@ -436,14 +449,7 @@ internal static class CanvasStore
             if (!near) continue;
             var channel = fx.targetTextureChannel ?? (TextureChannel)fx.TextureChannelReference;
             if (channel == null || channel.Identifier != "Fluid") continue;
-            float retained = 0;
-            for (int j = 0; sims != null && j < sims.Count; j++)
-            {
-                var sim = sims[j];
-                if (sim == null || sim.GravityMap != fx.GravityMap) continue;
-                if (landed) retained = Math.Max(retained, RetainedVolume(sim));
-                sim.ResetTimeout();
-            }
+            float retained = WakeSkinPaint(fx, sims, landed);
             BrushExtension.DrawSphere(canvas, channel, FFBrush.Fluid(Color.white, amount + retained, 1), center, radius, ComponentMask.All);
             fx.ResetTimeout();
         }
@@ -514,6 +520,8 @@ internal static class CanvasStore
     {
         foreach (var item in ByKey.Values.Where(x => x.Person == p).ToArray())
         {
+            slides.Remove(item);
+            item.Skin?.Clear();
             foreach (var texture in item.Saved.Values) texture.Dispose();
             ByKey.Remove(item.Key);
             foreach (var pointer in ByCanvas.Where(x => ReferenceEquals(x.Value, item)).Select(x => x.Key).ToArray()) ByCanvas.Remove(pointer);
@@ -540,8 +548,11 @@ internal static class CanvasStore
     }
     internal static void Clear(bool cleanLive)
     {
+        LeaveGun();
+        ClearSlides();
         foreach (var entry in ByKey.Values)
         {
+            entry.Skin?.Clear();
             foreach (var texture in entry.Saved.Values) texture.Dispose();
             entry.Saved.Clear();
             if (cleanLive && entry.Canvas != null && entry.Canvas.Initialized) entry.Canvas.InitializeTextureChannels();

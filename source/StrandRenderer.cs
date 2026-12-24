@@ -28,7 +28,7 @@ internal static class StrandRenderer
     private static Il2CppStructArray<int> indices;
     private static ConfigEntry<int> sides, samples;
     private static ConfigEntry<float> width, anchor, tip, thinning, variation, noiseMin, noiseMax;
-    private static ConfigEntry<float> amplitude, frequency, wavelength, lifetime, gloss, refraction;
+    private static ConfigEntry<float> amplitude, frequency, wavelength, lifetime, gloss, refraction, whiteTransparency;
     private static ConfigEntry<bool> nativeRefraction;
     private static bool needsAppearance;
     private static bool useProfile;
@@ -39,8 +39,7 @@ internal static class StrandRenderer
         int order = 1000;
         ConfigEntry<T> Range<T>(string key, T initial, T min, T max, string label, string text)
             where T : IComparable =>
-            config.Bind(group, key, initial, new ConfigDescription(text, new AcceptableValueRange<T>(min, max),
-                new ConfigurationManagerAttributes { DispName = label, Order = order-- }));
+            config.Bind(group, key, initial, NumericInput.Describe(key, label, order--, text, new AcceptableValueRange<T>(min, max)));
 
         width = Range("VisualWidthScale", 1f, .05f, 5f, "Width multiplier", "Scale the visible diameter of strands and drops. Volume and collision radius stay the same.");
         anchor = Range("VisualAnchorBulge", 2f, 1f, 5f, "Attachment width multiplier", "Set the width at outlets and surface contacts relative to the middle of a strand.");
@@ -53,13 +52,16 @@ internal static class StrandRenderer
         frequency = Range("VisualWobbleFrequency", 4f, 0f, 30f, "Wobble frequency (Hz)", "Set the number of cycles per second.");
         wavelength = Range("VisualWobbleWavelengthCm", 4f, .1f, 50f, "Wobble wavelength (cm)", "Set the distance between successive peaks along a strand.");
         lifetime = Range("VisualWobbleLifetime", .25f, 0f, 3f, "Wobble duration (s)", "Set how long each new point wobbles. Set to 0 to disable wobble.");
-        gloss = Range("HighlightStrength", 4.934498f, 0f, 10f, "Highlight strength", "Control the brightness of highlights on strands. Set to 0 to disable highlights.");
+        whiteTransparency = Range("WhiteTransparencyPercent", 0f, 0f, 100f, "White transparency (%)", "Thick drops appear whiter than thin strands. Set to 0 for maximum white or 100 for clear fluid with reflections and refraction. Group 04 has its own white transparency.");
+        gloss = Range("HighlightStrength", 2.5764194f, 0f, 10f, "Highlight strength", "Control the brightness of highlights on strands. Set to 0 to disable highlights.");
         nativeRefraction = config.Bind(group, "NativeRefraction", false, new ConfigDescription(
-            "Requires the original game appearance in group 06. Native refraction can change brightness with viewing angle. Full transparency hides the fluid. Disable for consistent lighting and gradual transparency.",
+            "Use the legacy game shader when original appearance is enabled in group 06. This bypasses white transparency. Leave off for adjustable white, reflections and refraction.",
             null, new ConfigurationManagerAttributes { DispName = "Use native refraction", Order = order-- }));
-        refraction = Range("RefractionLength", .01f, 0f, .1f, "Refraction strength", "Control how far the background shifts when native refraction is enabled.");
+        refraction = Range("RefractionLength", .1f, 0f, .1f, "Refraction strength", "Control background distortion. Set to 0 to retain reflections without sampling the background in the new strand material.");
         samples = Range("RenderSamples", 32, 2, 128, "Samples per strand", "Set the target number of cross sections. Short strands use fewer samples and retain every simulation point.");
         sides = Range("TubeSides", 8, 4, 24, "Sides per cross section", "More sides give strands a rounder outline and increase the triangle count.");
+        whiteTransparency.SettingChanged += Refresh;
+        StrandConfig.LeakWhiteTransparency.SettingChanged += Refresh;
         gloss.SettingChanged += Refresh;
         nativeRefraction.SettingChanged += Refresh;
         refraction.SettingChanged += Refresh;
@@ -72,18 +74,44 @@ internal static class StrandRenderer
 
     private static void Refresh(object sender, EventArgs args) => needsAppearance = true;
 
-    internal static void Begin()
-    {
-        geometry.Begin(new StrandStyle
+    private static StrandStyle OrdinaryStyle() =>
+        new StrandStyle
         {
             Width = width.Value, Anchor = anchor.Value, Tip = tip.Value, Thinning = thinning.Value,
             Variation = variation.Value, NoiseMin = .01f * noiseMin.Value, NoiseMax = .01f * noiseMax.Value,
             Amplitude = .01f * amplitude.Value, Wavelength = .01f * wavelength.Value,
             Frequency = frequency.Value, Lifetime = lifetime.Value, Sides = sides.Value, Samples = samples.Value
-        });
+        };
+
+    internal static void Begin() => geometry.Begin(OrdinaryStyle());
+
+    internal static void Add(StrandSolver solver, float fade = 1f, float whiteOpacity = -1)
+    {
+        // The shared water material defaults to clear. Preserve the existing
+        // shot tint explicitly in the vertex channel, as for leak deposits.
+        if (whiteOpacity < 0 && WaterGunStream.Active)
+            whiteOpacity = 1 - .01f * whiteTransparency.Value;
+        geometry.Add(solver, fade, whiteOpacity);
     }
 
-    internal static void Add(StrandSolver solver, float fade = 1f) => geometry.Add(solver, fade);
+    // The ordinary strand renderer is suspended for this entire scene. Reuse
+    // its dynamic buffers and force a material refresh when it resumes.
+    internal static Material ClearWater(float highlight, float length)
+    {
+        needsAppearance = true;
+        return StrandOptics.Get(true, 100, 17.90393f, highlight, length);
+    }
+
+    internal static void DrawWater(WaterJet jet, int tubeSides, float variation, Material clear, PersonState target)
+    {
+        geometry.Begin(WaterJet.Style(tubeSides, variation));
+        geometry.AddWater(jet.Draw);
+        if (StrandRuntime.HasGunDeposits) geometry.UseDepositStyle(OrdinaryStyle());
+        StrandRuntime.DrawWithWater(jet, target);
+        useProfile = false;
+        StrandOptics.Active = true;
+        End(clear);
+    }
 
     private static Texture2D Profile(bool original)
     {
@@ -134,6 +162,18 @@ internal static class StrandRenderer
     {
         bool original = SlimeMaterial.OriginalAppearance.Value;
         bool native = original && nativeRefraction.Value;
+        StrandOptics.Active = false;
+        if (!native)
+        {
+            var optics = StrandOptics.Get(needsAppearance, whiteTransparency.Value, SlimeMaterial.Transparency.Value,
+                gloss.Value, refraction.Value);
+            if (optics != null)
+            {
+                needsAppearance = useProfile = false;
+                StrandOptics.Active = true;
+                return optics;
+            }
+        }
         useProfile = !native;
         ref Material selected = ref (original ? ref reflection : ref particle);
         ref Shader shader = ref (native ? ref nativeShader : ref unlitShader);
@@ -189,13 +229,15 @@ internal static class StrandRenderer
 
     internal static void Hide()
     {
+        StrandOptics.Active = false;
         if (draw != null && draw.enabled) draw.enabled = false;
     }
 
-    internal static void End()
+    internal static void End(Material water = null)
     {
+        geometry.Finish();
         int n = geometry.Vertices, count = geometry.Count;
-        if (count == 0 || SlimeMaterial.Transparency.Value >= 100) { Hide(); return; }
+        if (count == 0 || (water == null && SlimeMaterial.Transparency.Value >= 100)) { Hide(); return; }
         if (mesh == null)
         {
             mesh = new Mesh { name = "AL liquid strands", hideFlags = HideFlags.HideAndDontSave, indexFormat = IndexFormat.UInt32 };
@@ -231,7 +273,12 @@ internal static class StrandRenderer
             draw.lightProbeUsage = LightProbeUsage.Off;
             draw.shadowCastingMode = ShadowCastingMode.On;
         }
-        var material = Appearance();
+        var material = water != null ? water : Appearance();
+        if (StrandOptics.Active)
+        {
+            geometry.CrossSection.AsSpan(0, n).CopyTo(MemoryMarshal.Cast<Vector2, N2>(uv.AsSpan()));
+            mesh.SetUVs(0, uv, 0, n);
+        }
         if (useProfile && onCamera == null)
         {
             onCamera = (Action<ScriptableRenderContext, Camera>)BeforeCamera;
@@ -243,6 +290,7 @@ internal static class StrandRenderer
 
     internal static void Clear()
     {
+        StrandOptics.Clear();
         if (onCamera != null) RenderPipelineManager.remove_beginCameraRendering(onCamera);
         onCamera = null;
         useProfile = false;

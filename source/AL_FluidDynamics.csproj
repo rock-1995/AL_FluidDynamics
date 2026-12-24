@@ -2,7 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net6.0</TargetFramework><LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable><ImplicitUsings>enable</ImplicitUsings><NoWarn>CS8632</NoWarn>
-    <AssemblyName>AL_FluidDynamics</AssemblyName><Version>0.1.64</Version>
+    <AssemblyName>AL_FluidDynamics</AssemblyName><Version>0.1.80</Version>
     <Deterministic>true</Deterministic><DebugType>none</DebugType>
     <PathMap>$(MSBuildProjectDirectory)=/_/AL_FluidDynamics</PathMap>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -15,5 +15,7 @@
     <Reference Include="$(GameRoot)\BepInEx\core\MonoMod.RuntimeDetour.dll"><Private>false</Private></Reference>
     <Reference Include="$(GameRoot)\BepInEx\core\BepInEx.Core.dll;$(GameRoot)\BepInEx\core\BepInEx.Unity.IL2CPP.dll;$(GameRoot)\BepInEx\core\BepInEx.Unity.Common.dll;$(GameRoot)\BepInEx\core\0Harmony.dll;$(GameRoot)\BepInEx\core\Il2CppInterop.Runtime.dll"><Private>false</Private></Reference>
     <Reference Include="$(InteropDir)\*.dll"><Private>false</Private></Reference>
+    <EmbeddedResource Include="Shaders/StrandD.bundle" LogicalName="AL_FluidDynamics.StrandD.bundle" />
+    <EmbeddedResource Include="Shaders/GunWash.bundle" LogicalName="AL_FluidDynamics.GunWash.bundle" />
   </ItemGroup>
 </Project>

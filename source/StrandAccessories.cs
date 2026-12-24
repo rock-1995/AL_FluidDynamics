@@ -52,6 +52,8 @@ internal static partial class StrandCollision
     }
 
     private static readonly Dictionary<PersonState, AccessorySet> accessories = new();
+    private static AccessorySet waterAccessories;
+    private static readonly HashSet<IntPtr> waterAccessoryRenderers = new();
     private static readonly Dictionary<string, Renderer> accessoryByKey = new();
     private static readonly HashSet<IntPtr> accessoryRenderers = new();
     private static readonly List<PersonState> missingAccessories = new();
@@ -63,15 +65,33 @@ internal static partial class StrandCollision
         foreach (var set in accessories.Values) set.Seen = false;
     }
 
-    internal static void DiscoverAccessories(PersonState person)
+    internal static void DiscoverAccessories(PersonState person) => DiscoverAccessories(person, null);
+
+    internal static void CollectWaterAccessories(PersonState person)
     {
-        if (!Available(person)) return;
+        waterAccessoryRenderers.Clear();
+        DiscoverAccessories(person, waterAccessories ??= new());
+    }
+
+    internal static void ClearWaterAccessories()
+    {
+        waterAccessoryRenderers.Clear();
+        waterAccessories = null;
+    }
+
+    private static void DiscoverAccessories(PersonState person, AccessorySet water)
+    {
+        if (water == null && !Available(person)) return;
         var items = person.Human.Acs?.Accessories;
         if (items == null) return;
-        if (!accessories.TryGetValue(person, out var set)) accessories[person] = set = new();
-        if (set.Seen) return; // Two native models can temporarily share the same actor.
-        set.Seen = true;
-        set.Equipped.Clear();
+        var set = water;
+        if (set == null)
+        {
+            if (!accessories.TryGetValue(person, out set)) accessories[person] = set = new();
+            if (set.Seen) return; // Two native models can temporarily share the same actor.
+            set.Seen = true;
+            set.Equipped.Clear();
+        }
         if (set.Slots.Length != items.Length) Array.Resize(ref set.Slots, items.Length);
         for (int i = 0; i < items.Length; i++)
         {
@@ -83,6 +103,14 @@ internal static partial class StrandCollision
             var known = set.Slots[i];
             if (known == null || !known.Matches(root, category, id))
                 set.Slots[i] = known = new AccessoryItem(person, i, root, category, id);
+            if (water != null)
+            {
+                // Non-readable rigid meshes need the same geometry reader as
+                // ordinary accessories, even without the ordinary slot map.
+                foreach (var target in known.Targets) waterAccessoryRenderers.Add(target.Source.Pointer);
+                CollectAccessory(person, known);
+                continue;
+            }
             set.Equipped.Add(known);
             foreach (var target in known.Targets)
             {
@@ -107,19 +135,25 @@ internal static partial class StrandCollision
         foreach (var (person, set) in accessories)
         {
             if (set.Equipped.Count == 0 || !Collectible(person)) continue;
-            foreach (var item in set.Equipped)
-                foreach (var target in item.Targets)
-                    Add(target.Source, person, false, slot: target.Slot);
+            foreach (var item in set.Equipped) CollectAccessory(person, item);
         }
+    }
+
+    private static void CollectAccessory(PersonState person, AccessoryItem item)
+    {
+        foreach (var target in item.Targets)
+            Add(target.Source, person, false, slot: target.Slot);
     }
 
     internal static Renderer ResolveAccessory(string key) => accessoryByKey.GetValueOrDefault(key);
 
     internal static bool IsAccessory(Renderer renderer) =>
-        renderer is not null && accessoryRenderers.Contains(renderer.Pointer);
+        renderer is not null && (accessoryRenderers.Contains(renderer.Pointer) ||
+            waterAccessoryRenderers.Contains(renderer.Pointer));
 
     private static void ClearAccessories()
     {
+        ClearWaterAccessories();
         accessories.Clear();
         accessoryByKey.Clear();
         accessoryRenderers.Clear();

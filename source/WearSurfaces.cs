@@ -163,6 +163,10 @@ internal static class WearSurfaces
     }
 
     private static readonly Dictionary<IntPtr,Item> Items = new();
+    // The water scene suspends ordinary canvases and may use a different model.
+    // Keep only renderer metadata here, never a paint layer or an Obi collider.
+    private static readonly Dictionary<IntPtr,Item> WaterHair = new();
+    internal static void ClearWaterHair() => WaterHair.Clear();
     private static readonly Dictionary<string, Renderer> StrandRenderers = new();
     private static readonly Dictionary<IntPtr,Target> ByCollider = new(), ByCanvas = new();
     internal static bool OwnsHairCollider(ObiColliderBase collider) => collider != null && ByCollider.ContainsKey(collider.Pointer);
@@ -172,11 +176,13 @@ internal static class WearSurfaces
     internal static void CollectStrandSurfaces()
     {
         foreach (var item in Items.Values)
-        {
-            if (!StrandCollision.Collectible(item.Person)) continue;
-            foreach (var target in item.Targets)
-                StrandCollision.Add(target.Source, item.Person, false, target, CanvasStore.StrandSlot.ForHair(target.Key));
-        }
+            if (StrandCollision.Collectible(item.Person)) CollectHair(item);
+    }
+
+    private static void CollectHair(Item item)
+    {
+        foreach (var target in item.Targets)
+            StrandCollision.Add(target.Source, item.Person, false, target, CanvasStore.StrandSlot.ForHair(target.Key));
     }
 
     internal static void WetAdhesion(ObiSolver solver, ObiColliderBase owner, Vector3 point, bool nativeContact, bool landed)
@@ -268,7 +274,7 @@ internal static class WearSurfaces
             }
         return false;
     }
-    internal static void Discover(PersonState person)
+    internal static void Discover(PersonState person, bool water = false)
     {
         var human = person.Human;
         if (!Plugin.HairFlow.Value || human.IsReloading || !human.Component.gameObject.activeInHierarchy) return;
@@ -277,18 +283,21 @@ internal static class WearSurfaces
         for (int i = 0; i < hairs.Length; i++)
         {
             var hair = hairs[i];
-            if (hair?.Obj != null) Add(person, hair.Obj, "hair/" + i + "/" + hair.Info?.Id,
+            if (hair?.Obj == null) continue;
+            var item = Add(water ? WaterHair : Items, person, hair.Obj, "hair/" + i + "/" + hair.Info?.Id,
                 hair.Cmp?.rendHair ?? hair.Renderers, HairFaceBudget / hairs.Length);
+            if (water) CollectHair(item);
         }
     }
-    private static void Add(PersonState person, GameObject root, string id, Il2CppReferenceArray<Renderer> provided, int budget)
+    private static Item Add(Dictionary<IntPtr,Item> cache, PersonState person, GameObject root, string id,
+        Il2CppReferenceArray<Renderer> provided, int budget)
     {
-        if (Items.TryGetValue(root.Pointer, out var known))
+        if (cache.TryGetValue(root.Pointer, out var known))
         {
-            if (known.Matches(person, id, provided)) { known.Seen = generation; return; }
+            if (known.Matches(person, id, provided)) { known.Seen = generation; return known; }
             // A character reload can replace the renderers under the same root.
             foreach (var target in known.Targets) { target.Snapshot(); target.Dispose(); }
-            Items.Remove(root.Pointer);
+            cache.Remove(root.Pointer);
         }
         var item = new Item { Root = root, Person = person, Id = id, Seen = generation,
             ProvidedCount = provided?.Length ?? -1 };
@@ -335,7 +344,7 @@ internal static class WearSurfaces
             t.FaceBudget = minimum + share - assigned;
             assigned = share;
         }
-        Items[root.Pointer] = item;
+        return cache[root.Pointer] = item;
     }
     internal static void EndDiscovery()
     {

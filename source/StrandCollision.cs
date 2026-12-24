@@ -164,7 +164,8 @@ internal static partial class StrandCollision
     }
 
     private static VisibleSurface CharacterHit(Vector3 from, Vector3 to, float radius, PersonState skip,
-        out float fraction, out Surface selected, out Vector3 point, out Vector3 normal, bool allowBody = false)
+        out float fraction, out Surface selected, out Vector3 point, out Vector3 normal, bool allowBody = false,
+        bool skipBodyOnly = false)
     {
         fraction = 1f;
         point = normal = default;
@@ -174,7 +175,10 @@ internal static partial class StrandCollision
         var hi = new Vector3(Math.Max(from.x, to.x) + radius, Math.Max(from.y, to.y) + radius, Math.Max(from.z, to.z) + radius);
         foreach (var surface in surfaces)
         {
-            if (skip != null && surface.Person == skip && !(allowBody && surface.Slot.Body)) continue;
+            // While leaving a skin outlet, only that actor's body is the
+            // source. A garment directly over it can catch the first drop.
+            if (skip != null && surface.Person == skip &&
+                (skipBodyOnly ? surface.Slot.Body : !(allowBody && surface.Slot.Body))) continue;
             if (lo.x > surface.Max.x || hi.x < surface.Min.x || lo.y > surface.Max.y ||
                 hi.y < surface.Min.y || lo.z > surface.Max.z || hi.z < surface.Min.z) continue;
             var hit = VisibleSurface.Sweep(surface.Renderer, from, to, radius, ref fraction, out var at, out var n);
@@ -226,13 +230,20 @@ internal static partial class StrandCollision
     }
 
     internal static VisibleSurface Hit(Vector3 from, Vector3 to, float radius, PersonState emitter,
-        bool ignoreEmitter, bool mouth, out PersonState owner, out Vector3 point, out Vector3 normal, out CanvasStore.StrandSlot slot)
+        bool ignoreEmitter, bool mouth, out PersonState owner, out Vector3 point, out Vector3 normal, out CanvasStore.StrandSlot slot,
+        bool paint = true, bool skipBodyOnly = false) =>
+        Hit(from, to, radius, emitter, ignoreEmitter, mouth, out owner, out point, out normal, out slot,
+            out _, paint, skipBodyOnly);
+
+    internal static VisibleSurface Hit(Vector3 from, Vector3 to, float radius, PersonState emitter,
+        bool ignoreEmitter, bool mouth, out PersonState owner, out Vector3 point, out Vector3 normal, out CanvasStore.StrandSlot slot,
+        out float fraction, bool paint = true, bool skipBodyOnly = false)
     {
         Collect();
         owner = null;
         slot = default;
         var face = CharacterHit(from, to, radius, ignoreEmitter ? emitter : null,
-            out var fraction, out var selected, out point, out normal, mouth);
+            out fraction, out var selected, out point, out normal, mouth, skipBodyOnly);
         // During source cooldown the normal contact radius could bridge the
         // open lips. Still stop an actual crossing of the face or oral meshes.
         // Released residue can settle on the tongue at normal contact radius.
@@ -240,7 +251,7 @@ internal static partial class StrandCollision
         var oral = mouth && Available(emitter) ? OralHit(emitter, from, to, ignoreEmitter ? 0 : radius,
             ref fraction, out oralPoint, out oralNormal) : null;
         if (StrandConfig.HitGround.Value && fraction > 0f &&
-            World(from, to, radius, fraction, out var ground, out var contact, out var direction))
+            World(from, to, radius, ref fraction, out var ground, out var contact, out var direction))
         {
             point = contact;
             normal = direction;
@@ -256,10 +267,10 @@ internal static partial class StrandCollision
         }
         if (face == null) return null;
         owner = selected.Person;
-        slot = selected.Slot;
+        slot = selected.Slot.Body && face.BodySlot.Body ? face.BodySlot : selected.Slot;
         // Paint just the winning impact. An earlier candidate may be obscured by clothes or scenery.
         // Standalone accessories have no native skin or garment paint channel.
-        if (!slot.Accessory && StrandConfig.PaintOnContact.Value)
+        if (paint && !slot.Accessory && StrandConfig.PaintOnContact.Value)
         {
             try
             {
@@ -272,7 +283,7 @@ internal static partial class StrandCollision
         return face;
     }
 
-    private static bool World(Vector3 from, Vector3 to, float radius, float fraction, out Transform ground,
+    private static bool World(Vector3 from, Vector3 to, float radius, ref float fraction, out Transform ground,
         out Vector3 point, out Vector3 normal)
     {
         ground = null;
@@ -308,6 +319,8 @@ internal static partial class StrandCollision
             point = hit.point;
             normal = hit.normal;
         }
-        return ground != null;
+        if (ground == null) return false;
+        fraction = maxDistance / distance;
+        return true;
     }
 }

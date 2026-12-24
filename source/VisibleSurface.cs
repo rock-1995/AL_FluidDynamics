@@ -20,8 +20,9 @@ internal sealed partial class VisibleSurface
     private static readonly HashSet<IntPtr> queued = new();
     private static readonly List<IntPtr> invalid = new();
     private readonly SurfaceMesh surface;
-    private readonly int i, j, k;
+    private readonly int i, j, k, index;
     private Vector3 bary;
+    internal Vector3 Weights => bary;
     private readonly GroundPose ground;
     private readonly Vector3 groundLocal;
     private static readonly Dictionary<IntPtr, GroundPose> groundPoses = new();
@@ -59,10 +60,10 @@ internal sealed partial class VisibleSurface
         return false;
     }
     internal bool SameMesh(VisibleSurface other) => surface != null && ReferenceEquals(surface, other?.surface);
-    internal object MeshIdentity => surface;
+    internal object MeshIdentity => (object)surface?.Body ?? surface;
     // Slide mutates the barycentric weights. Two drops at the same spot
     // must not subsequently move one another by sharing a binding.
-    internal VisibleSurface CopyBinding() => new(surface, i, j, k, bary);
+    internal VisibleSurface CopyBinding() => new(surface, index, bary);
     internal VisibleSurface Touching(Vector3 point, float radius, bool stationary)
     {
         if (surface == null || !Drawn(surface.Renderer)) return null;
@@ -111,11 +112,13 @@ internal sealed partial class VisibleSurface
         foreach (var key in invalid) { meshes[key].Dispose(); meshes.Remove(key); }
     }
 
-    private VisibleSurface(SurfaceMesh surface, int i, int j, int k, Vector3 bary)
+    private VisibleSurface(SurfaceMesh surface, int index, Vector3 bary)
     {
         this.surface = surface;
         surface.RememberLayout();
-        this.i = i; this.j = j; this.k = k;
+        this.index = index;
+        var t = surface.Triangles;
+        i = t[index]; j = t[index + 1]; k = t[index + 2];
         this.bary = bary;
     }
 
@@ -149,8 +152,16 @@ internal sealed partial class VisibleSurface
         int face = mesh.Lookup().Sweep(new(from.x, from.y, from.z), new(delta.x, delta.y, delta.z),
             radius, ref fraction, out var w);
         if (face < 0) return null;
-        var indices = mesh.Triangles;
-        var result = new VisibleSurface(mesh, indices[face], indices[face + 1], indices[face + 2], new(w.X, w.Y, w.Z));
+        VisibleSurface result = null;
+        // An overlapping droplet can start within reach of both sides of
+        // a seam. Resolve simultaneous hits on the unified skin by distance.
+        if (fraction == 0 && mesh.Body?.Topology is { } skin)
+        {
+            float best = radius * radius;
+            int hit = skin.Find(skin.First(mesh.Part) + face / 3, new(from.x, from.y, from.z), ref best, out var weights);
+            if (hit >= 0) result = mesh.Body.Binding(hit, weights);
+        }
+        result ??= new VisibleSurface(mesh, face, new(w.X, w.Y, w.Z));
         result.Read(out point);
         normal = result.TriangleNormal();
         var side = from + fraction * delta - point;
@@ -164,15 +175,39 @@ internal sealed partial class VisibleSurface
     // The strand owns this binding. Advance in the posed triangle, and only
     // visit its mesh index when crossing an edge. A curved jaw or lip cannot
     // be followed with a free world-space tangent offset.
-    internal VisibleSurface Slide(Vector3 current, Vector3 shift)
+    internal VisibleSurface Slide(Vector3 current, Vector3 shift, ref CanvasStore.StrandSlot slot, bool faceDrop = false)
     {
         var target = current + shift;
-        if (surface.Interior(i, j, k, target, out var weights))
+        if (surface.Interior(i, j, k, target, out var weights, out int exit))
         {
             bary = weights;
             return this;
         }
+        if (faceDrop && surface.FaceSkin)
+        {
+            var weights3 = new N3(bary.x, bary.y, bary.z);
+            int next = index;
+            surface.WalkFace(ref next, ref weights3, new N3(shift.x, shift.y, shift.z));
+            var w = new Vector3(weights3.X, weights3.Y, weights3.Z);
+            if (next != index) return new VisibleSurface(surface, next, w);
+            bary = w;
+            return this;
+        }
         float squared = shift.sqrMagnitude;
+        if (slot.Body && surface.Body?.Get() is { } skin)
+        {
+            int face = SkinFace;
+            int next = skin.Find(face, new(target.x, target.y, target.z), ref squared, out var w, exit);
+            if (next < 0) return this;
+            if (next == face)
+            {
+                bary = new Vector3(w.X, w.Y, w.Z);
+                return this;
+            }
+            var binding = surface.Body.Binding(next, w);
+            slot = binding.BodySlot;
+            return binding;
+        }
         return Closest(surface.Renderer, target, ref squared) ?? this;
     }
 
@@ -183,7 +218,9 @@ internal sealed partial class VisibleSurface
         if (surface.Rejected(next)) return null;
         if (!next.Update()) return null;
         if (next == surface) return this;
-        return surface.Compatible(next) ? new VisibleSurface(next, i, j, k, bary) : null;
+        if (!surface.Compatible(next)) return null;
+        if (surface.FaceSkin) next.FaceSkin = true;
+        return new VisibleSurface(next, index, bary);
     }
 
     // A replacement may carry hundreds of contacts. Resolve and check it
@@ -197,7 +234,7 @@ internal sealed partial class VisibleSurface
             surface.Remap = Rebind(slot.Resolve())?.surface;
         }
         var next = surface.Remap;
-        return next == null ? null : new VisibleSurface(next, i, j, k, bary);
+        return next == null ? null : new VisibleSurface(next, index, bary);
     }
 
     internal bool Read(out Vector3 center)
@@ -300,8 +337,7 @@ internal sealed partial class VisibleSurface
         // distant garment just because their renderer bounds overlap the hit.
         if (posed.Bounds.SqrDistance(point) > best) return null;
         int face = posed.Lookup().Find(new N3(point.x, point.y, point.z), ref best, out var bary);
-        var indices = posed.Triangles;
-        return face < 0 ? null : new VisibleSurface(posed, indices[face], indices[face+1], indices[face+2],
+        return face < 0 ? null : new VisibleSurface(posed, face,
             new Vector3(bary.X, bary.Y, bary.Z));
     }
 
@@ -315,7 +351,7 @@ internal sealed partial class VisibleSurface
         return posed;
     }
 
-    private sealed class SurfaceMesh
+    private sealed partial class SurfaceMesh
     {
         internal readonly Renderer Renderer;
         internal int RemapRevision = -1;
@@ -329,6 +365,7 @@ internal sealed partial class VisibleSurface
         private Mesh baked;
         private readonly Il2CppSystem.Collections.Generic.List<Vector3> vertices = new();
         private IntPtr localData;
+        private int vertexCount;
         private Matrix4x4 matrix;
         private N3[] world;
         private TriangleLookup lookup;
@@ -341,6 +378,20 @@ internal sealed partial class VisibleSurface
         private Bounds localBounds;
         internal Bounds Bounds;
         internal int[] Triangles;
+        internal bool FaceSkin;
+        private SkinTopology faceTopology;
+        private Func<int, N3> faceVertex;
+
+        internal void WalkFace(ref int offset, ref N3 weights, N3 step)
+        {
+            if (faceTopology == null)
+            {
+                var vertices = ReferenceVertices(!original.isReadable, out _);
+                faceTopology = new SkinTopology(new[] { vertices }, new[] { Triangles }, null);
+                faceVertex = Vertex;
+            }
+            faceTopology.WalkFace(Triangles, faceVertex, ref offset, ref weights, step);
+        }
         internal SurfaceMesh(Renderer renderer)
         {
             Renderer = renderer;
@@ -354,17 +405,13 @@ internal sealed partial class VisibleSurface
             if (disposed || Renderer == null) return false;
             var current = skin != null ? skin.sharedMesh : filter?.sharedMesh;
             if (current == null) return false;
-            if (current == original) return true;
+            if (current == original) return !FaceSkin || current.vertexCount == vertexCount;
             // Pregnancy releases/recreates its mesh lease at native character
             // boundaries. The same renderer and vertex layout still describe
             // the same attachment, even when the previous clone was destroyed.
             if (skin == null || layout == null) return false;
             var readable = current;
-            if (!readable.isReadable)
-            {
-                skin.BakeMesh(baked, true);
-                readable = baked;
-            }
+            if (!readable.isReadable) readable = Bake();
             if (!layout.Matches(readable)) return false;
             original = current;
             localData = IntPtr.Zero;
@@ -385,6 +432,16 @@ internal sealed partial class VisibleSurface
                 return exists;
             }
         }
+        private Mesh Bake()
+        {
+            // Scene unload can destroy the native bake target independently
+            // of the wrapper. A new layout may also be checked before posing.
+            if (baked == null) baked = new Mesh { name = "Fluid attachment surface", hideFlags = HideFlags.DontUnloadUnusedAsset };
+            // Compensate for renderer scale here. ToWorld applies it once
+            // through the full matrix, as on the painted surface.
+            skin.BakeMesh(baked, true);
+            return baked;
+        }
         internal bool Update()
         {
             if (revision == Revision) return localData != IntPtr.Zero;
@@ -395,12 +452,7 @@ internal sealed partial class VisibleSurface
             var readable = original;
             if (skin != null)
             {
-                // Unity's scene cleanup can destroy the native asset while its
-                // managed wrapper is still non-null. Keep owned bake targets
-                // until Dispose, and use Unity's lifetime-aware null check.
-                if (baked == null) baked = new Mesh { name = "Fluid attachment surface", hideFlags = HideFlags.DontUnloadUnusedAsset };
-                skin.BakeMesh(baked, true);
-                readable = baked;
+                readable = Bake();
             }
             else if (!readable.isReadable)
             {
@@ -434,7 +486,9 @@ internal sealed partial class VisibleSurface
             localBounds = readable.bounds;
             UpdateBounds();
             readable.GetVertices(vertices);
-            localData = vertices.Count == 0 ? IntPtr.Zero : vertices._items.Pointer + 4 * IntPtr.Size;
+            vertexCount = vertices.Count;
+            localData = vertexCount == 0 || (Body?.Topology is { } topology && !SameVertexCount(topology))
+                ? IntPtr.Zero : vertices._items.Pointer + 4 * IntPtr.Size;
             return localData != IntPtr.Zero;
         }
         private void UpdateBounds()
@@ -453,22 +507,28 @@ internal sealed partial class VisibleSurface
         internal unsafe Vector3 Point(int i, int j, int k, Vector3 bary)
         {
             var v = (N3*)localData;
-            var p = ToWorld(v[i]*bary.x + v[j]*bary.y + v[k]*bary.z);
+            var p = Body?.Topology == null ? ToWorld(v[i]*bary.x + v[j]*bary.y + v[k]*bary.z)
+                : Vertex(i)*bary.x + Vertex(j)*bary.y + Vertex(k)*bary.z;
             return new Vector3(p.X, p.Y, p.Z);
         }
 
-        internal unsafe Vector3 Normal(int i, int j, int k)
+        internal Vector3 Normal(int i, int j, int k)
         {
-            var v = (N3*)localData;
-            var a = ToWorld(v[i]);
-            var n = N3.Cross(ToWorld(v[j]) - a, ToWorld(v[k]) - a);
+            var a = Vertex(i);
+            var n = N3.Cross(Vertex(j) - a, Vertex(k) - a);
             float length = n.Length();
             return length > 0 ? new Vector3(n.X / length, n.Y / length, n.Z / length) : default;
         }
 
         // A rigid accessory may use its readable asset directly, without
         // ever owning a baked copy. Only save its layout on a real binding.
-        internal void RememberLayout() => layout ??= new MeshLayout(baked != null ? baked : original);
+        internal void RememberLayout()
+        {
+            if (layout != null && Triangles != null) return;
+            var readable = baked != null ? baked : original;
+            layout ??= new MeshLayout(readable);
+            EnsureTriangles(readable);
+        }
 
         // GetMesh replaces a SurfaceMesh when its vertex layout changes.
         // Skip baking and comparing an already rejected candidate until then.
@@ -488,37 +548,46 @@ internal sealed partial class VisibleSurface
             return true;
         }
 
-        internal unsafe bool Interior(int i, int j, int k, Vector3 target, out Vector3 weights)
+        internal bool Interior(int i, int j, int k, Vector3 target, out Vector3 weights, out int exit)
         {
-            var v = (N3*)localData;
-            var a = ToWorld(v[i]);
-            var u = ToWorld(v[j]) - a;
-            var w = ToWorld(v[k]) - a;
+            var a = Vertex(i);
+            var u = Vertex(j) - a;
+            var w = Vertex(k) - a;
             var q = new N3(target.x, target.y, target.z) - a;
             var normal = N3.Cross(u, w);
             float determinant = normal.LengthSquared();
             weights = default;
+            exit = -1;
             if (determinant <= 0) return false;
             float y = N3.Dot(normal, N3.Cross(q, w)) / determinant;
             float z = N3.Dot(normal, N3.Cross(u, q)) / determinant;
             float x = 1 - y - z;
-            if (!(x >= 0 && y >= 0 && z >= 0)) return false;
+            if (!(x >= 0 && y >= 0 && z >= 0))
+            {
+                exit = x <= y && x <= z ? 0 : y <= z ? 1 : 2;
+                return false;
+            }
             weights = new Vector3(x, y, z);
             return true;
         }
 
-        internal unsafe TriangleLookup Lookup()
+        private void EnsureTriangles(Mesh readable)
         {
-            if (worldRevision == revision || (lookup != null && skin == null && indexedMatrix.Equals(matrix))) return lookup;
             if (Triangles == null)
             {
-                var readable = baked != null ? baked : original;
                 if (skin != null) layout ??= new MeshLayout(readable);
                 var indices = new List<int>();
                 for (int sub = 0; sub < readable.subMeshCount; sub++)
                     if (readable.GetTopology(sub) == MeshTopology.Triangles) indices.AddRange(readable.GetTriangles(sub).ToArray());
                 Triangles = indices.ToArray();
             }
+        }
+
+        internal unsafe TriangleLookup Lookup()
+        {
+            if (Body?.Get() is { } topology && Body.Pose(Part)) return topology.Lookup(Part);
+            if (worldRevision == revision || (lookup != null && skin == null && indexedMatrix.Equals(matrix))) return lookup;
+            EnsureTriangles(baked != null ? baked : original);
             if (world == null || world.Length != vertices.Count)
             {
                 world = new N3[vertices.Count];
@@ -533,6 +602,7 @@ internal sealed partial class VisibleSurface
         }
         internal void Dispose()
         {
+            Body?.Clear();
             disposed = true;
             exists = false;
             localData = IntPtr.Zero;
@@ -546,7 +616,7 @@ internal sealed partial class VisibleSurface
     private sealed class MeshLayout
     {
         private readonly int vertices;
-        private readonly Vector2[] uv;
+        internal readonly Vector2[] uv;
         private readonly (MeshTopology topology, int[] indices)[] submeshes;
         internal MeshLayout(Mesh mesh)
         {

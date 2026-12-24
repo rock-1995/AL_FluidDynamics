@@ -6,38 +6,72 @@ namespace AL_FluidDynamics;
 // volume test starts a pool. Flowing drops stay together while touching.
 internal sealed class StrandPool
 {
-    private const float Radius = .015f;
+    internal const float ShotSpeed = .008733625f, LeakSpeed = .02183406f;
+    // Spatial index only. The physical radii determine which cells to visit.
+    private const float CellWidth = .03f;
     internal enum Phase { Ordinary, Flowing, Bead }
     internal class Member
     {
         internal Phase Pool;
         internal float SpeedScale;
+        internal bool Slid, HasNeighbor;
+        internal N3 SlideDelta;
+        internal long LastGroup;
+        internal long RecentTail;
+        private double idleSeconds;
+
+        internal bool ExpiredIdle(List<StrandPoint> points, int index, float dt, float limit)
+        {
+            var p = points[index];
+            if (limit <= 0)
+            {
+                idleSeconds = 0;
+                return false;
+            }
+            if (!p.Visible || p.Placing || p.Placed) return false;
+            // A temporary gap in a strand does not sever either link.
+            if (!p.Pinned || p.RootPinned || p.Volume <= 0 || Slid || HasNeighbor ||
+                (index > 0 && !p.BreakBefore) ||
+                (index + 1 < points.Count && !points[index + 1].BreakBefore))
+            {
+                idleSeconds = 0;
+                return false;
+            }
+            if (dt > 0) idleSeconds += dt;
+            return (float)idleSeconds >= limit;
+        }
     }
 
     private struct Layer
     {
-        internal object Person, Mesh;
         internal StrandPoint Point;
         internal Member Contact;
-        internal int Next, Parent, Count, Bead;
-        internal float LocalVolume, MovingVolume, Below;
-        internal bool Active;
+        internal int Next, Parent, Count, Head, Tail, FirstBead, NextBead;
+        internal N3 Motion;
+        internal double Volume, MovingVolume;
+        internal float Below, Along;
+        internal bool WasFlowing, CanStart;
+        internal long Group;
     }
 
     private readonly Dictionary<(int, int, int), int> heads = new();
+    private readonly Dictionary<long, int> deposits = new();
     private Layer[] layers = new Layer[64];
     private int count;
+    private long nextGroup, nextTrailTag;
     private float largest, threshold, beadSpacing;
+    internal bool TrackIdle;
 
     internal void Clear()
     {
         heads.Clear();
+        deposits.Clear();
         Array.Clear(layers, 0, count);
         count = 0;
         largest = 0;
     }
 
-    private static int Cell(float x) => (int)MathF.Floor(x / (2 * Radius));
+    private static int Cell(float x) => (int)MathF.Floor(x / CellWidth);
 
     internal void Begin(float entryVolume, float spacing = .5f)
     {
@@ -46,18 +80,22 @@ internal sealed class StrandPool
         beadSpacing = spacing;
     }
 
-    internal void Add(object person, object mesh, StrandPoint point, Member contact)
+    internal void Add(StrandPoint point, Member contact)
     {
+        contact.HasNeighbor = false;
+        if (threshold <= 0 || contact.Pool != Phase.Bead) point.ClearTrail();
         if (threshold <= 0)
         {
             contact.Pool = Phase.Ordinary;
-            return;
+            contact.LastGroup = 0;
+            if (!TrackIdle) return;
         }
-        if (person == null || mesh == null || !point.Visible || !point.Pinned ||
+        if (!point.Visible || !point.Pinned ||
             point.RootPinned || point.Placing || point.Volume <= 0) return;
         if (count == layers.Length) Array.Resize(ref layers, 2 * count);
-        layers[count] = new Layer { Person = person, Mesh = mesh, Point = point, Contact = contact,
-            LocalVolume = point.Volume, Parent = count, Count = 1, Bead = -1 };
+        layers[count] = new Layer { Point = point, Contact = contact,
+            Parent = count, Count = 1, Head = -1, Tail = -1, FirstBead = -1 };
+        if (point.TrailTag != 0) deposits[point.TrailTag] = count;
         largest = Math.Max(largest, point.Radius);
         count++;
     }
@@ -72,15 +110,13 @@ internal sealed class StrandPool
         return i;
     }
 
-    // Visit each pair once. The existing neighbourhood is used for entry
-    // volume only. Connectivity uses the two current physical radii, never
-    // a travel counter, a visual width setting or the collision padding.
+    // Link touching drops once, independently of visual width and collision padding.
     private void Connect(int i)
     {
         ref var a = ref layers[i];
         var p = a.Point;
         var at = p.Position;
-        float reach = Math.Max(Radius, p.Radius + largest);
+        float reach = 2 * p.Radius + largest;
         int x0 = Cell(at.X - reach), y0 = Cell(at.Y - reach), z0 = Cell(at.Z - reach);
         int x1 = Cell(at.X + reach), y1 = Cell(at.Y + reach), z1 = Cell(at.Z + reach);
         for (int x = x0; x <= x1; x++)
@@ -91,35 +127,16 @@ internal sealed class StrandPool
             for (; j >= 0; j = layers[j].Next)
             {
                 ref var b = ref layers[j];
-                if (!ReferenceEquals(a.Person, b.Person) || !ReferenceEquals(a.Mesh, b.Mesh) ||
-                    N3.Dot(p.Normal, b.Point.Normal) <= 0) continue;
                 float squared = N3.DistanceSquared(at, b.Point.Position);
-                if (squared <= Radius * Radius)
-                {
-                    a.LocalVolume += b.Point.Volume;
-                    b.LocalVolume += p.Volume;
-                }
-                float contact = p.Radius + b.Point.Radius;
-                if (squared > contact * contact) continue;
-                // A moving group can leave its next bead before clearing the
-                // previous one. Apply the same distance to two retained beads
-                // so their overlap alone does not immediately merge them.
-                if (beadSpacing < 1f && (a.Contact.Pool == Phase.Bead || b.Contact.Pool == Phase.Bead))
-                {
-                    float spacing = contact * beadSpacing;
-                    if (squared > spacing * spacing) continue;
-                }
+                if (!StrandPoint.WithinTrail(p.Radius, b.Point.Radius, squared)) continue;
+                a.Contact.HasNeighbor = b.Contact.HasNeighbor = true;
                 int first = Root(i), second = Root(j);
                 if (first == second) continue;
-                // Keep the first deposited point as the base of a new mass.
                 if (second < first) (first, second) = (second, first);
                 layers[second].Parent = first;
                 layers[first].Count += layers[second].Count;
-                // A dense single pool needs no more pairs once this point
-                // is connected to every predecessor and entry is certain.
-                if (layers[first].Count == i + 1 &&
-                    (a.LocalVolume >= threshold || b.LocalVolume >= threshold ||
-                     a.Contact.Pool == Phase.Flowing || b.Contact.Pool == Phase.Flowing)) return;
+                // Every earlier drop is already in this component.
+                if (layers[first].Count == i + 1) return;
             }
         }
     }
@@ -134,40 +151,136 @@ internal sealed class StrandPool
             layers[i].Next = heads.GetValueOrDefault(key, -1);
             heads[key] = i;
         }
+        if (threshold <= 0) return;
+        // A late contact can join two chains. Sum after all links are final,
+        // so each drop contributes exactly once even in a closed loop.
         for (int i = 0; i < count; i++)
         {
             ref var layer = ref layers[i];
             ref var group = ref layers[Root(i)];
-            group.Active |= layer.LocalVolume >= threshold || layer.Contact.Pool == Phase.Flowing;
-            if (group.Bead < 0 && layer.Contact.Pool == Phase.Bead) group.Bead = i;
+            group.Volume += layer.Point.Volume;
+            group.WasFlowing |= layer.Contact.Pool == Phase.Flowing;
+            group.Motion += layer.Contact.SlideDelta * layer.Point.Volume;
+            // The trail a pool just left behind must not peel off again when
+            // its head separates. A new drop or two newly touching trails can
+            // start another pool, using the full volume of all the beads.
+            group.CanStart |= layer.Contact.Pool != Phase.Bead || layer.Point.Volume >= threshold ||
+                layer.Contact.LastGroup == 0 || layer.Contact.LastGroup != group.Contact.LastGroup;
         }
+        // Follow actual surface travel, excluding motion of the wearer. A new
+        // pool without history drains downhill. Never pin its leading drop.
         for (int i = 0; i < count; i++)
         {
             ref var layer = ref layers[i];
             ref var group = ref layers[Root(i)];
             var c = layer.Contact;
-            if (!group.Active || group.Count == 1)
+            if (group.Group == 0) group.Group = ++nextGroup;
+            c.LastGroup = group.Group;
+            if (!group.CanStart || ((group.Count == 1 || !group.WasFlowing) && (float)group.Volume < threshold))
             {
                 if (c.Pool == Phase.Flowing) c.Pool = Phase.Ordinary;
                 continue;
             }
-            // Once the moving part passes the spacing threshold, its next
-            // innermost drop wets the surface. No new mass or points.
-            // Merging two pools also leaves just one base between them.
-            if (group.Bead < 0) group.Bead = i;
-            c.Pool = group.Bead == i ? Phase.Bead : Phase.Flowing;
-            if (c.Pool == Phase.Flowing) group.MovingVolume += layer.Point.Volume;
+            layer.Along = group.Motion == N3.Zero ? -layer.Point.Position.Y : N3.Dot(layer.Point.Position, group.Motion);
+            if (group.Head < 0 || Ahead(i, group.Head)) group.Head = i;
+        }
+        // Old trail beads contribute their full volume. Only the choice of
+        // the next deposit uses spacing, never the reach of the pool.
+        for (int i = 0; i < count; i++)
+        {
+            ref var layer = ref layers[i];
+            ref var group = ref layers[Root(i)];
+            if (group.Head < 0) continue;
+            if (i != group.Head && layer.Point.Volume < threshold)
+            {
+                if (layer.Contact.Pool == Phase.Bead)
+                {
+                    layer.NextBead = group.FirstBead;
+                    group.FirstBead = i;
+                    continue;
+                }
+                if (group.Tail < 0 || Ahead(group.Tail, i)) group.Tail = i;
+            }
+            if (i == group.Head || layer.Point.Volume >= threshold) layer.Contact.Pool = Phase.Flowing;
+            group.MovingVolume += layer.Point.Volume;
+        }
+        for (int i = 0; i < count; i++)
+        {
+            ref var group = ref layers[i];
+            if (group.Tail < 0) continue;
+            ref var tail = ref layers[group.Tail];
+            if (NearBead(tail.Point, group.FirstBead, out long previous)) continue;
+            // A small drop can travel beyond ordinary contact in one frame.
+            // Keep the preceding tail only if this drop actually touched it
+            // before sliding. The normal film break test still applies below.
+            if (previous == 0 && tail.Contact.Pool == Phase.Flowing)
+                previous = tail.Contact.RecentTail;
+            tail.Contact.Pool = Phase.Bead;
+            tail.Point.TrailTag = ++nextTrailTag;
+            tail.Point.TrailFrom = previous;
+            group.MovingVolume -= tail.Point.Volume;
         }
         // A viscous film shears along the surface. Layers next to the base
         // travel slower than the exposed liquid, along the same local slope.
         for (int i = 0; i < count; i++)
         {
             ref var layer = ref layers[i];
-            if (layer.Contact.Pool != Phase.Flowing) continue;
             ref var group = ref layers[Root(i)];
-            float depth = (group.Below + .5f * layer.Point.Volume) / group.MovingVolume;
+            layer.Contact.RecentTail = 0;
+            if (layer.Contact.Pool == Phase.Bead)
+            {
+                var p = layer.Point;
+                if (p.TrailFrom != 0 && deposits.TryGetValue(p.TrailFrom, out int index))
+                {
+                    var other = layers[index].Point;
+                    if (!StrandPoint.FilmReaches(p.Radius, other.Radius, N3.DistanceSquared(p.Position, other.Position)))
+                        p.TrailFrom = 0;
+                }
+                continue;
+            }
+            layer.Point.ClearTrail();
+            if (group.Head < 0) continue;
+            layer.Contact.Pool = Phase.Flowing;
+            if (group.Tail >= 0)
+            {
+                var tail = layers[group.Tail].Point;
+                if (tail.TrailTag != 0 && StrandPoint.WithinTrail(layer.Point.Radius, tail.Radius,
+                    N3.DistanceSquared(layer.Point.Position, tail.Position)))
+                    layer.Contact.RecentTail = tail.TrailTag;
+            }
+            float depth = (float)((group.Below + .5f * layer.Point.Volume) / group.MovingVolume);
             group.Below += layer.Point.Volume;
             layer.Contact.SpeedScale = 1 + 3 * depth * (2 - depth);
         }
+    }
+
+    private bool Ahead(int a, int b)
+    {
+        ref var x = ref layers[a];
+        ref var y = ref layers[b];
+        if (x.Along != y.Along) return x.Along > y.Along;
+        if (x.Contact.Pool != y.Contact.Pool)
+            return x.Contact.Pool == Phase.Flowing || y.Contact.Pool == Phase.Bead;
+        if (x.Point.Volume != y.Point.Volume) return x.Point.Volume > y.Point.Volume;
+        return x.Point.Age < y.Point.Age;
+    }
+
+    private bool NearBead(StrandPoint p, int index, out long previous)
+    {
+        previous = 0;
+        float nearest = float.PositiveInfinity;
+        for (; index >= 0; index = layers[index].NextBead)
+        {
+            var other = layers[index].Point;
+            float spacing = (p.Radius + other.Radius) * beadSpacing;
+            float d2 = N3.DistanceSquared(p.Position, other.Position);
+            if (d2 <= spacing * spacing) return true;
+            // Remember only a direct neighbour of the freshly deposited
+            // tail, not a remote drop connected through the moving pool.
+            if (d2 >= nearest || !StrandPoint.WithinTrail(p.Radius, other.Radius, d2)) continue;
+            nearest = d2;
+            previous = other.TrailTag;
+        }
+        return false;
     }
 }

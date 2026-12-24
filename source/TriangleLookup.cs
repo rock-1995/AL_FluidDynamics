@@ -9,14 +9,20 @@ internal sealed class TriangleLookup
     private const int BlockSize = 32 * 3;
     private readonly int[] indices;
     private readonly (Vector3 min, Vector3 max)[] blocks;
+    private const int BlocksPerGroup = 8;
+    private readonly (Vector3 min, Vector3 max)[] groups;
     private readonly Vector3[] vertices;
     private int lastBlock;
 
     internal TriangleLookup(int[] indices, Vector3[] vertices)
+        : this(indices, vertices, false) { }
+
+    internal TriangleLookup(int[] indices, Vector3[] vertices, bool skin)
     {
         this.indices = indices;
         this.vertices = vertices;
         blocks = new (Vector3, Vector3)[(indices.Length + BlockSize - 1) / BlockSize];
+        if (skin) groups = new (Vector3, Vector3)[(blocks.Length + BlocksPerGroup - 1) / BlocksPerGroup];
     }
 
     internal void Refit()
@@ -33,6 +39,18 @@ internal sealed class TriangleLookup
             }
             blocks[block] = (min, max);
         }
+        if (groups == null) return;
+        for (int i = 0; i < groups.Length; i++)
+        {
+            int begin = i * BlocksPerGroup, end = Math.Min(blocks.Length, begin + BlocksPerGroup);
+            var (min, max) = blocks[begin];
+            for (int b = begin + 1; b < end; b++)
+            {
+                min = Vector3.Min(min, blocks[b].min);
+                max = Vector3.Max(max, blocks[b].max);
+            }
+            groups[i] = (min, max);
+        }
     }
 
     internal int Find(Vector3 point, ref float best, out Vector3 bary)
@@ -42,8 +60,22 @@ internal sealed class TriangleLookup
         if (blocks.Length == 0) return face;
         int seed = lastBlock;
         Search(seed, point, ref best, ref face, ref bary);
-        for (int i = 0; i < blocks.Length; i++)
-            if (i != seed) Search(i, point, ref best, ref face, ref bary);
+        if (groups == null)
+        {
+            for (int i = 0; i < blocks.Length; i++)
+                if (i != seed) Search(i, point, ref best, ref face, ref bary);
+        }
+        else
+        {
+            for (int i = 0; i < groups.Length; i++)
+            {
+                var (min, max) = groups[i];
+                if (Vector3.DistanceSquared(point, Vector3.Clamp(point, min, max)) > best) continue;
+                int begin = i * BlocksPerGroup, end = Math.Min(blocks.Length, begin + BlocksPerGroup);
+                for (int b = begin; b < end; b++)
+                    if (b != seed) Search(b, point, ref best, ref face, ref bary);
+            }
+        }
         return face;
     }
 
@@ -142,8 +174,16 @@ internal sealed class TriangleLookup
         for (int i = start; i < end; i += 3)
         {
             var a = vertices[indices[i]];
-            var ab = vertices[indices[i + 1]] - a;
-            var ac = vertices[indices[i + 2]] - a;
+            var b = vertices[indices[i + 1]];
+            var c = vertices[indices[i + 2]];
+            if (groups != null)
+            {
+                var lo = Vector3.Min(a, Vector3.Min(b, c));
+                var hi = Vector3.Max(a, Vector3.Max(b, c));
+                if (Vector3.DistanceSquared(p, Vector3.Clamp(p, lo, hi)) > best) continue;
+            }
+            var ab = b - a;
+            var ac = c - a;
             var cross = Vector3.Cross(ab, ac);
             if (cross.LengthSquared() == 0) continue;
             var weights = ClosestWeights(p - a, ab, ac);

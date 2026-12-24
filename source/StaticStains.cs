@@ -10,7 +10,10 @@ internal static class StaticStains
 {
     internal static ConfigEntry<bool> Show;
     private static int[] levelIds;
-    internal static bool Hidden => Plugin.Active && !Show.Value;
+    // The gun suspends ordinary simulation, but entering it must not
+    // reapply fixed clothing and skin stains that the user has hidden.
+    internal static bool Hidden => Plugin.Enabled.Value && !Runtime.Clearing &&
+        (!MassageScope.Active || MassageScope.InWaterGun) && !Show.Value;
 
     internal static void Install(ConfigFile config, Harmony harmony)
     {
